@@ -18,6 +18,8 @@ import { Errors } from '../utils/errors.js';
 import { logger } from '../config/logger.js';
 import { audit } from './audit.service.js';
 import { sanitizeBankConnection } from '../models/BankConnection.js';
+import { BankAccount } from '../models/BankAccount.js';
+import { estateFilterClause } from '../utils/estateFilter.js';
 
 function sanitizeAuthError(err) {
   const msg = err?.message ? String(err.message).slice(0, 200) : 'authentication_failed';
@@ -166,26 +168,45 @@ export const connectionService = {
     return toPublic(connection);
   },
 
-  async list(clientId) {
-    const rows = await BankConnection.find({ clientId }).sort({ createdAt: -1 });
+  async list(clientId, estateFilter = null) {
+    const query = { clientId };
+    if (estateFilter) {
+      // Connections have no estate of their own; scope them to connections that
+      // serve at least one BankAccount in the caller's allowed estates.
+      const connectionIds = await BankAccount.distinct('connectionId', {
+        clientId,
+        ...estateFilterClause(estateFilter),
+        connectionId: { $ne: null },
+      });
+      query._id = { $in: connectionIds };
+    }
+    const rows = await BankConnection.find(query).sort({ createdAt: -1 });
     return rows.map(toPublic);
   },
 
-  async get(clientId, connectionId) {
+  async get(clientId, connectionId, estateFilter = null) {
     const connection = await BankConnection.findOne({ _id: connectionId, clientId });
     if (!connection) throw Errors.NotFound('Bank connection not found');
+    if (estateFilter) {
+      const inScope = await BankAccount.exists({
+        clientId,
+        connectionId: connection._id,
+        ...estateFilterClause(estateFilter),
+      });
+      if (!inScope) throw Errors.NotFound('Bank connection not found');
+    }
     return connection;
   },
 
-  async getPublic(clientId, connectionId) {
-    return toPublic(await this.get(clientId, connectionId));
+  async getPublic(clientId, connectionId, estateFilter = null) {
+    return toPublic(await this.get(clientId, connectionId, estateFilter));
   },
 
   /**
    * Rotate credential material and bump credentialVersion (invalidates prior token caches).
    */
-  async reauthorize(clientId, connectionId, credentialMaterial, userId = null) {
-    const connection = await this.get(clientId, connectionId);
+  async reauthorize(clientId, connectionId, credentialMaterial, userId = null, estateFilter = null) {
+    const connection = await this.get(clientId, connectionId, estateFilter);
 
     if (connection.status === 'disconnected') {
       throw Errors.Conflict('Disconnected connections cannot be reauthorized; create a new connection');
@@ -338,8 +359,8 @@ export const connectionService = {
     return toPublic(updated);
   },
 
-  async disconnect(clientId, connectionId, userId = null) {
-    const connection = await this.get(clientId, connectionId);
+  async disconnect(clientId, connectionId, userId = null, estateFilter = null) {
+    const connection = await this.get(clientId, connectionId, estateFilter);
     connection.status = 'disconnected';
     connection.updatedByUserId = userId;
     connection.authMeta = {

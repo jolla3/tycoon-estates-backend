@@ -83,7 +83,11 @@ export function aggregateRentCharges(charges, { allowEmpty = false } = {}) {
   const dueDates = new Set();
   for (const charge of charges) {
     const type = TYPES.includes(charge.chargeType) ? charge.chargeType : 'OTHER';
-    const due = requireCents(charge.amountDueCents, 'amountDueCents');
+    const amountDue = requireCents(charge.amountDueCents, 'amountDueCents');
+    const adjustment = charge.adjustmentCents == null
+      ? 0
+      : requireCents(charge.adjustmentCents, 'adjustmentCents', { signed: true });
+    const due = requireCents(amountDue + adjustment, 'netDueCents');
     const paid = requireCents(charge.amountPaidCents, 'amountPaidCents');
     const balance = requireCents(charge.balanceCents, 'balanceCents', { signed: true });
     const key = type === 'RENT' ? 'rentCents'

@@ -97,7 +97,7 @@ const TEMPLATES = {
     rentOutstandingCents, waterOutstandingCents,
     electricityOutstandingCents, otherOutstandingCents,
     previousArrearsCents, paidCents, totalOutstandingCents,
-    dueDate, currency = 'KES',
+    dueDate, statementRevision = null, currency = 'KES',
   }) => {
     for (const [field, value] of Object.entries({
       rentOutstandingCents, waterOutstandingCents,
@@ -117,6 +117,8 @@ const TEMPLATES = {
       paidCents ? 'Paid this period: ' + money.format(paidCents, currency) + '.' : null,
       'Total outstanding: ' + money.format(totalOutstandingCents, currency) + '.',
       dueDate ? 'Due: ' + dueDate + '.' : null,
+      Number.isSafeInteger(statementRevision) && statementRevision > 0
+        ? 'Statement revision: ' + statementRevision + '.' : null,
     ].filter(Boolean);
     return lines.join(' ');
   },

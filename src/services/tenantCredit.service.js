@@ -91,9 +91,10 @@ async function projectCharge(chargeId, scope, session) {
   const paid = rows[0]?.total || 0;
   const charge = await RentCharge.findOne({ _id: chargeId, ...scope }).session(session);
   if (!charge) throw Errors.Conflict('RentCharge left scope during projection');
+  const netDue = charge.amountDueCents + (charge.adjustmentCents || 0);
   charge.amountPaidCents = paid;
-  charge.balanceCents = charge.amountDueCents - paid;
-  charge.status = statusAfterPayment(charge.amountDueCents, paid);
+  charge.balanceCents = netDue - paid;
+  charge.status = statusAfterPayment(netDue, paid);
   await charge.save({ session });
   return charge;
 }

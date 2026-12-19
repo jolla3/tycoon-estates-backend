@@ -22,7 +22,7 @@ const LedgerSchema = new Schema(
     runningBalanceCents: { type: Number, required: true },
     referenceType: {
       type: String,
-      enum: ['Payment', 'RentCharge', 'BankTransaction', 'Manual', 'Deposit', 'DepositMovement', null],
+      enum: ['Payment', 'RentCharge', 'ChargeAdjustment', 'BankTransaction', 'Manual', 'Deposit', 'DepositMovement', null],
       default: null,
     },
     referenceId: { type: Schema.Types.ObjectId, default: null },

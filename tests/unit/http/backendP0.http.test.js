@@ -35,6 +35,19 @@ jest.unstable_mockModule('../../../src/utils/houseTypeIndexReadiness.js', () => 
   inspectHouseTypeIndexes: jest.fn(async () => ({ aligned: true })),
   assertHouseTypeIndexesAligned: jest.fn(async () => {}),
 }));
+jest.unstable_mockModule('../../../src/utils/ensureIndexes.js', () => ({
+  areFinancialIndexesReady: () => true,
+  _setFinancialIndexesReadyForTests: () => {},
+}));
+jest.unstable_mockModule('../../../src/utils/paymentReceiptIndexReadiness.js', () => ({
+  assertPaymentReceiptIndexesAligned: jest.fn(async () => ({ aligned: true })),
+}));
+jest.unstable_mockModule('../../../src/utils/bankPaymentIndexReadiness.js', () => ({
+  assertBankPaymentIndexesAligned: jest.fn(async () => {}),
+}));
+jest.unstable_mockModule('../../../src/config/database.js', () => ({
+  supportsMongoTransactions: () => true,
+}));
 
 const { errorHandler } = await import('../../../src/middlewares/errorHandler.js');
 const { default: transactionRoutes } = await import('../../../src/routes/transaction.routes.js');

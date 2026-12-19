@@ -12,6 +12,7 @@ import { Estate } from '../models/Estate.js';
 import { ledgerService } from './ledger.service.js';
 import { tenancyService } from './tenancy.service.js';
 import { RentCharge } from '../models/RentCharge.js';
+import { BillingStatement } from '../models/BillingStatement.js';
 import { Tenancy } from '../models/Tenancy.js';
 import { aggregateRentCharges, sumOutstandingCents } from '../utils/smsBilling.js';
 import { getSmsProvider } from './sms/sms.factory.js';
@@ -23,6 +24,7 @@ import { logger } from '../config/logger.js';
 import { estateFilterClause } from '../utils/estateFilter.js';
 import { audit } from './audit.service.js';
 import { protectedSmsHistoryDetails } from './g5ProtectedSms.service.js';
+import { smsSegments } from '../utils/utilityCalculation.js';
 
 import {
   TEMPLATES,
@@ -80,6 +82,10 @@ export const smsService = {
     forceResend = false,
     idempotencyKey: providedKey,
     session = null,
+    templateVersion = null,
+    statementId = null,
+    statementRevision = null,
+    segmentCount = null,
   }) {
     if (!clientId) throw Errors.InvalidRequest('clientId is required');
     if (!estateId) throw Errors.InvalidRequest('estateId is required for SMS');
@@ -124,6 +130,10 @@ export const smsService = {
       priority,
       period,
       notificationVersion: version,
+      templateVersion: templateVersion || version,
+      statementId,
+      statementRevision,
+      segmentCount: segmentCount ?? smsSegments(body),
       broadcastId,
       idempotencyKey,
     };
@@ -363,13 +373,26 @@ export const smsService = {
         dueDate,
         currency: estate.currency || 'KES',
       };
+      const statementQuery = { clientId, estateId, period: p };
+      if (tenancyIds.length) statementQuery.tenancyId = { $in: tenancyIds };
+      else if (tenant?._id) statementQuery.tenantId = tenant._id;
+      else if (house?._id) statementQuery.houseId = house._id;
+      const latestStatement = await BillingStatement.findOne(statementQuery)
+        .sort({ revision: -1 }).lean();
+      const statementRevision = latestStatement?.revision || 0;
+      variables.statementRevision = statementRevision || null;
       const message = prefixEstate(estate.name, previewSms('billing_notification', variables));
+      const templateVersion = NOTIFICATION_VERSIONS.billing_notification;
       return {
         template,
-        notificationVersion: NOTIFICATION_VERSIONS[template] || template,
+        notificationVersion: templateVersion,
+        templateVersion,
+        statementId: latestStatement?._id || null,
+        statementRevision,
         period: p,
         recipient: tenant?.phone ? maskPhone(tenant.phone) : null,
         message,
+        segments: smsSegments(message),
         variables,
       };
     }
@@ -419,10 +442,11 @@ export const smsService = {
       }).lean();
       for (const c of charges) {
         const t = c.chargeType || 'RENT';
-        if (t === 'RENT') rentCents = c.amountDueCents;
-        else if (t === 'WATER') waterCents = c.amountDueCents;
-        else if (t === 'ELECTRICITY') electricityCents = c.amountDueCents;
-        else otherCents += c.amountDueCents;
+        const netDueCents = (c.amountDueCents || 0) + (c.adjustmentCents || 0);
+        if (t === 'RENT') rentCents = netDueCents;
+        else if (t === 'WATER') waterCents = netDueCents;
+        else if (t === 'ELECTRICITY') electricityCents = netDueCents;
+        else otherCents += netDueCents;
         paidCents += c.amountPaidCents;
         if (c.dueDate && !dueDate) dueDate = dateUtil.format(c.dueDate, 'DD MMM YYYY');
       }
@@ -462,9 +486,11 @@ export const smsService = {
     return {
       template,
       notificationVersion: NOTIFICATION_VERSIONS[template] || template,
+      templateVersion: NOTIFICATION_VERSIONS[template] || null,
       period: p,
       recipient: phone ? maskPhone(phone) : null,
       message,
+      segments: smsSegments(message),
       variables: {
         tenantName,
         houseNumber,
@@ -566,10 +592,10 @@ export const smsService = {
       );
     }
 
-    // Dedupe by tenant id
+    // Dedupe by tenant id; tenants who opted out are not messaged.
     const byId = new Map();
     for (const t of tenants) {
-      if (t.phone) byId.set(String(t._id), t);
+      if (t.phone && t.smsOptOut !== true) byId.set(String(t._id), t);
     }
     return [...byId.values()];
   },
@@ -611,6 +637,10 @@ export const smsService = {
     for (const tenant of recipients) {
       let body = message;
       let smsType = campaignType === 'billing_notification' ? 'billing_notification' : 'broadcast';
+      let statementId = null;
+      let statementRevision = null;
+      let templateVersion = version;
+      let segmentCount = null;
       if (isTemplate) {
         try {
           const preview = await this.preview(clientId, {
@@ -622,6 +652,10 @@ export const smsService = {
           });
           body = preview.message;
           smsType = campaignType === 'billing_notification' ? 'billing_notification' : 'broadcast';
+          statementId = preview.statementId || null;
+          statementRevision = preview.statementRevision || null;
+          templateVersion = preview.templateVersion || version;
+          segmentCount = preview.segments || null;
         } catch {
           if (!message) continue; // skip tenant if template cannot render and no fallback
           body = message;
@@ -639,7 +673,11 @@ export const smsService = {
         type: smsType,
         priority: 7,
         period: p,
-        notificationVersion: version,
+        notificationVersion: templateVersion,
+        templateVersion,
+        statementId,
+        statementRevision,
+        segmentCount,
         broadcastId,
         forceResend,
       });
@@ -684,8 +722,13 @@ export const smsService = {
   },
 
   async queueBillingNotificationsForEstate(clientId, estateId, period = dateUtil.currentPeriod(), { skipTenantIds = [] } = {}) {
-    const estate = await Estate.findOne({ _id: estateId, clientId }).select('name currency').lean();
+    const estate = await Estate.findOne({ _id: estateId, clientId })
+      .select('name currency billingSmsMode billingSmsTemplateVersion').lean();
     if (!estate?.name) throw Errors.InvalidRequest('Billing notification estate ownership could not be verified');
+    const billingSmsMode = estate.billingSmsMode || 'MANUAL';
+    if (billingSmsMode !== 'AUTO') {
+      return { estateId: String(estateId), period, queued: 0, skipped: 0, skippedMode: true, billingSmsMode };
+    }
 
     const tenancies = await Tenancy.find({
       clientId, estateId, status: { $in: ['ACTIVE', 'CLOSED'] },
@@ -748,6 +791,10 @@ export const smsService = {
     for (const [tenantKey, group] of grouped) {
       if (invalidGroups.has(tenantKey)) continue;
       const tenant = tenantById.get(tenantKey);
+      if (tenant?.smsOptOut === true) {
+        skipped += 1;
+        continue;
+      }
       if (!tenant?.phone) {
         logger.warn(
           { estateId: String(estateId), tenantId: tenantKey, period, reason: 'tenant_phone_missing' },
@@ -779,6 +826,13 @@ export const smsService = {
         const dueDate = current.dueDates
           .map((date) => dateUtil.format(date, 'DD MMM YYYY'))
           .join(', ') || null;
+        const latestStatement = await BillingStatement.findOne({
+          clientId, period,
+          ...(tenantTenancyIds.length ? { tenancyId: { $in: tenantTenancyIds } } : {}),
+          tenantId: tenant._id,
+        }).sort({ revision: -1 }).lean();
+        const statementRevision = latestStatement?.revision || 0;
+        const templateVersion = estate.billingSmsTemplateVersion || NOTIFICATION_VERSIONS.billing_notification;
         const message = previewSms('billing_notification', {
           tenantName: tenant.name,
           houseNumber: houseNumbers.join(', ') || 'your registered house',
@@ -791,9 +845,11 @@ export const smsService = {
           paidCents: current.paidCents,
           totalOutstandingCents,
           dueDate,
+          statementRevision: statementRevision || null,
           currency: estate.currency || 'KES',
         });
-        const idempotencyKey = 'billing:' + String(clientId) + ':' + String(estateId) + ':' + tenantKey + ':' + period + ':v2';
+        const statementIdentity = latestStatement ? String(latestStatement._id) : 'derived';
+        const idempotencyKey = 'billing:' + String(clientId) + ':' + String(estateId) + ':' + tenantKey + ':' + period + ':v3:' + statementIdentity + ':' + statementRevision + ':' + templateVersion;
         const result = await this.queueSms({
           clientId,
           estateId,
@@ -804,7 +860,10 @@ export const smsService = {
           type: 'billing_notification',
           priority: 7,
           period,
-          notificationVersion: 'billing_notification:v2',
+          notificationVersion: templateVersion,
+          templateVersion,
+          statementId: latestStatement?._id || null,
+          statementRevision,
           idempotencyKey,
         });
         if (result.created) queued += 1;
@@ -818,6 +877,117 @@ export const smsService = {
       }
     }
     return { estateId: String(estateId), period, queued, skipped };
+  },
+
+  /**
+   * Queue a statement SMS for one tenant/house. The message is rendered from
+   * saved RentCharge data + the latest persisted statement revision; the
+   * idempotency key binds statement id/revision/template version so a resend is
+   * explicit. Opted-out tenants are rejected rather than silently messaged.
+   */
+  async sendStatement(clientId, { tenantId, houseId, period, forceResend = false } = {}, estateFilter = null) {
+    const p = period || dateUtil.currentPeriod();
+    if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(p))) {
+      throw Errors.InvalidRequest('period must use YYYY-MM format');
+    }
+    if (!tenantId && !houseId) {
+      throw Errors.InvalidRequest('Select a tenant (or house) to send a billing statement');
+    }
+
+    let tenant = null;
+    let house = null;
+    if (tenantId) {
+      tenant = await Tenant.findOne({
+        _id: tenantId, clientId, status: 'active', ...estateFilterClause(estateFilter),
+      }).lean();
+      if (!tenant) throw Errors.TenantNotFound();
+      if (tenant.smsOptOut === true) {
+        throw Errors.Conflict('Tenant has opted out of SMS notifications');
+      }
+      if (!tenant.phone) throw Errors.InvalidRequest('Selected tenant has no phone number on file');
+      houseId = houseId || tenant.houseId || null;
+    }
+    if (houseId) {
+      house = await House.findOne({
+        _id: houseId, clientId, ...estateFilterClause(estateFilter),
+      }).lean();
+      if (!house) throw Errors.HouseNotFound();
+      if (!tenant) {
+        if (house.tenantId) {
+          tenant = await Tenant.findOne({
+            _id: house.tenantId, clientId, status: 'active', ...estateFilterClause(estateFilter),
+          }).lean();
+        }
+        if (!tenant) {
+          const active = await Tenancy.findOne({
+            clientId, houseId: house._id, status: 'ACTIVE', ...estateFilterClause(estateFilter),
+          }).sort({ startAt: -1, _id: -1 }).lean();
+          if (active?.tenantId) {
+            tenant = await Tenant.findOne({
+              _id: active.tenantId, clientId, status: 'active', ...estateFilterClause(estateFilter),
+            }).lean();
+          }
+        }
+        if (!tenant) throw Errors.TenantNotFound();
+        if (tenant.smsOptOut === true) {
+          throw Errors.Conflict('Tenant has opted out of SMS notifications');
+        }
+        if (!tenant.phone) throw Errors.InvalidRequest('Selected tenant has no phone number on file');
+      }
+      if (tenant.estateId && house.estateId && String(tenant.estateId) !== String(house.estateId)) {
+        throw Errors.Conflict('Tenant and house belong to different estates');
+      }
+    }
+
+    const estateId = tenant.estateId || house?.estateId || null;
+    if (!estateId) throw Errors.InvalidRequest('Could not resolve estate for the selected recipient');
+
+    const preview = await this.preview(clientId, {
+      template: 'billing_notification',
+      tenantId: tenant._id,
+      houseId: houseId || undefined,
+      period: p,
+      estateFilter,
+    });
+    const templateVersion = preview.templateVersion || NOTIFICATION_VERSIONS.billing_notification;
+    const statementId = preview.statementId || null;
+    const statementRevision = preview.statementRevision || 0;
+    const statementIdentity = statementId ? String(statementId) : 'derived';
+    const baseKey = 'billing:' + [
+      String(clientId), String(estateId), String(tenant._id), p, 'v3',
+      statementIdentity, String(statementRevision), String(templateVersion),
+    ].join(':');
+    const idempotencyKey = forceResend
+      ? `${baseKey}:resend:${crypto.randomBytes(8).toString('hex')}`
+      : baseKey;
+    const { doc, created } = await this.queueSms({
+      clientId,
+      estateId,
+      tenantId: tenant._id,
+      houseId: houseId || tenant.houseId || null,
+      to: tenant.phone,
+      message: preview.message,
+      type: 'billing_notification',
+      priority: 7,
+      period: p,
+      notificationVersion: templateVersion,
+      templateVersion,
+      statementId,
+      statementRevision,
+      segmentCount: preview.segments,
+      idempotencyKey,
+      forceResend: Boolean(forceResend),
+    });
+    return {
+      jobId: doc._id,
+      status: doc.status,
+      reused: !created,
+      statementId,
+      statementRevision,
+      templateVersion,
+      segments: preview.segments,
+      forceResend: Boolean(forceResend),
+    };
   },
 
   async history(clientId, estateFilter, { limit = 100 } = {}) {
@@ -841,10 +1011,14 @@ export const smsService = {
    */
   async _claimNextBatch(limit = 20) {
     const claimed = [];
+    const staleBefore = new Date(Date.now() - 5 * 60 * 1000);
     for (let i = 0; i < limit; i += 1) {
       const job = await SmsMessage.findOneAndUpdate(
         {
-          status: 'queued',
+          $or: [
+            { status: 'queued' },
+            { status: 'processing', processingStartedAt: { $lte: staleBefore } },
+          ],
           $and: [
             { $or: [{ deliveryMode: 'STANDARD' }, { deliveryMode: { $exists: false } }] },
             { $or: [{ dispatchMode: 'ENABLED' }, { dispatchMode: { $exists: false } }] },
@@ -858,6 +1032,46 @@ export const smsService = {
       claimed.push(job);
     }
     return claimed;
+  },
+
+  async deliveryMetrics(clientId, estateFilter, { period = null, type = null } = {}) {
+    const filter = { clientId, ...estateFilterClause(estateFilter) };
+    if (period) filter.period = period;
+    if (type) filter.type = type;
+    const rows = await SmsMessage.find(filter)
+      .select('status type period notificationVersion templateVersion segmentCount statementId statementRevision createdAt sentAt failedAt deliveryMode')
+      .lean();
+    const byStatus = { queued: 0, processing: 0, sent: 0, failed: 0, unknown: 0, cancelled: 0 };
+    const byType = {};
+    const byTemplateVersion = {};
+    let segments = 0;
+    let statementLinked = 0;
+    let protectedCount = 0;
+    for (const row of rows) {
+      byStatus[row.status] = (byStatus[row.status] || 0) + 1;
+      byType[row.type] = (byType[row.type] || 0) + 1;
+      const version = row.templateVersion || row.notificationVersion || 'unknown';
+      byTemplateVersion[version] = (byTemplateVersion[version] || 0) + 1;
+      if (Number.isSafeInteger(row.segmentCount)) segments += row.segmentCount;
+      if (row.statementId) statementLinked += 1;
+      if (row.deliveryMode === 'G5_PROTECTED') protectedCount += 1;
+    }
+    const total = rows.length;
+    const attempted = total - (byStatus.queued + byStatus.processing + byStatus.cancelled);
+    const delivered = byStatus.sent;
+    return {
+      period: period || null,
+      type: type || null,
+      total,
+      byStatus,
+      byType,
+      byTemplateVersion,
+      segments,
+      statementLinked,
+      protectedCount,
+      deliveryRatePercent: attempted > 0 ? Math.round((delivered / attempted) * 1000) / 10 : null,
+      failureRatePercent: attempted > 0 ? Math.round((byStatus.failed / attempted) * 1000) / 10 : null,
+    };
   },
 
   async processQueuedBatch(limit = 50) {

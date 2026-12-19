@@ -380,6 +380,70 @@ export const platformService = {
   },
 
   /**
+   * Repair a client with no Subscription row. This is distinct from updating an
+   * existing subscription: it is insert-only, transactional with required audit,
+   * and fails closed when a row already exists.
+   */
+  async repairClientSubscription(clientId, patch = {}, actor, reqMeta = {}) {
+    if (!mongoose.isValidObjectId(clientId)) throw Errors.NotFound('Client not found');
+    const client = await Client.findById(clientId).select('_id name').lean();
+    if (!client) throw Errors.NotFound('Client not found');
+
+    const session = await mongoose.startSession();
+    let result;
+    try {
+      await session.withTransaction(async () => {
+        const existing = await Subscription.findOne({ clientId: client._id }).session(session).lean();
+        if (existing) {
+          throw Errors.Conflict('Client already has a subscription; update the existing subscription instead');
+        }
+        const created = await subscriptionService.createForManager(
+          client._id, patch, actor, { session }
+        );
+        const safe = typeof created.toObject === 'function' ? created.toObject() : created;
+        await auditRequired({
+          clientId: client._id,
+          userId: actor._id,
+          action: 'SUBSCRIPTION_REPAIRED_BY_MANAGER',
+          resource: 'Subscription',
+          resourceId: safe._id,
+          description: `Repaired missing subscription for client "${client.name}"`,
+          metadata: {
+            plan: safe.plan,
+            products: [...(safe.products || [])],
+            startDate: safe.startDate || null,
+            endDate: safe.endDate || null,
+          },
+          ipAddress: reqMeta.ip,
+          userAgent: reqMeta.userAgent,
+        }, { session });
+        result = {
+          id: String(safe._id),
+          clientId: String(safe.clientId),
+          plan: safe.plan,
+          status: safe.status,
+          startDate: safe.startDate,
+          endDate: safe.endDate || null,
+          products: Array.isArray(safe.products) ? safe.products : [],
+          assignedByUserId: safe.assignedByUserId ? String(safe.assignedByUserId) : null,
+          lastChangedByUserId: safe.lastChangedByUserId ? String(safe.lastChangedByUserId) : null,
+          createdAt: safe.createdAt,
+          updatedAt: safe.updatedAt,
+          repaired: true,
+        };
+      });
+      return result;
+    } catch (err) {
+      if (Number(err?.code) === 11000) {
+        throw Errors.Conflict('Client already has a subscription; update the existing subscription instead');
+      }
+      throw err;
+    } finally {
+      await session.endSession();
+    }
+  },
+
+  /**
    * Read-only entitlement inventory. Includes active+inactive clients and clients with no
    * subscription. Products come ONLY from Subscription.products; integration state is not used.
    */

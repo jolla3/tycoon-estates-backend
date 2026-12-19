@@ -4,11 +4,13 @@
 // on double-submit via document.cookie — the browser will not expose the
 // API-domain csrf-token cookie to SPA JavaScript on another origin.
 //
-// Protection model:
-//   1. Cross-origin browser requests always send Origin. We require Origin
-//      to be in FRONTEND_URL (env). Attackers cannot forge Origin.
-//   2. When the client *can* send X-CSRF-Token (same-origin or after
-//      reading the exposed response header), it must match the cookie.
+// Protection model (strict double-submit):
+//   1. Cross-origin browser requests always send Origin. When an Origin is
+//      present it must be in FRONTEND_URL (env). Attackers cannot forge Origin.
+//   2. EVERY state-changing request must carry BOTH the readable csrf-token
+//      cookie AND a matching X-CSRF-Token header. A valid Origin alone is NOT
+//      sufficient (a sibling subdomain / same-site attacker can still send
+//      credentialed requests without being able to read the cookie value).
 //   3. Login/signup remain exempt (no session yet to forge).
 //   4. Webhooks never hit this middleware (mounted separately).
 
@@ -56,28 +58,19 @@ export function csrfProtection(req, res, next) {
   const headerToken = req.headers['x-csrf-token'];
   const origin = req.headers.origin;
 
-  // Prefer strict double-submit when the client sent the header.
-  if (cookieToken && headerToken) {
-    if (cookieToken === headerToken) return next();
+  // When the browser supplies an Origin it must be allow-listed. This is an
+  // additional check — never a substitute for the double-submit pair.
+  if (origin && !isAllowedOrigin(origin)) {
+    return apiResponse.error(res, 'FORBIDDEN', 'Origin not allowed', 403);
+  }
+
+  if (!cookieToken || !headerToken) {
+    // Prime the cookie for a legitimate next attempt if it was absent.
+    if (!cookieToken) ensureCsrfToken(req, res);
     return apiResponse.error(res, 'FORBIDDEN', 'CSRF token missing or invalid', 403);
   }
 
-  // Cross-origin SPA: browser sends Origin; it cannot be forged by a script.
-  // Require an allowlisted Origin and a CSRF cookie (set on a prior response).
-  if (origin) {
-    if (!isAllowedOrigin(origin)) {
-      return apiResponse.error(res, 'FORBIDDEN', 'Origin not allowed', 403);
-    }
-    if (!cookieToken) {
-      // Prime cookie for the next attempt; still reject this mutation.
-      ensureCsrfToken(req, res);
-      return apiResponse.error(res, 'FORBIDDEN', 'CSRF token missing or invalid', 403);
-    }
-    return next();
-  }
-
-  // No Origin (same-site navigation or non-browser): require double-submit.
-  if (!cookieToken || !headerToken || cookieToken !== headerToken) {
+  if (cookieToken !== headerToken) {
     return apiResponse.error(res, 'FORBIDDEN', 'CSRF token missing or invalid', 403);
   }
   next();

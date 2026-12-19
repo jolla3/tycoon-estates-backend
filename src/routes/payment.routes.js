@@ -26,6 +26,11 @@ export const paymentListQuerySchema = z.object({
   origin: z.enum(['MANUAL', 'MPESA', 'BANK']).optional(),
   tenderMethod: tenderMethods.optional(),
   status: z.enum(['CONFIRMED']).optional(),
+  search: z.string().trim().max(80).optional(),
+  sort: z.enum(['NEWEST', 'OLDEST', 'AMOUNT_DESC', 'AMOUNT_ASC']).optional(),
+  allocation: z.enum(['ALL', 'ALLOCATED', 'PARTIAL', 'UNALLOCATED', 'UNKNOWN']).optional(),
+  reconciliation: z.enum(['ALL', 'VERIFIED', 'EXCEPTIONS']).optional(),
+  period: periodString.optional(),
 }).strict();
 
 

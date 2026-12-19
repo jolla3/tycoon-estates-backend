@@ -32,11 +32,16 @@ function normalizeBillingLines(raw, defaultRentCents, defaultDueDay) {
     if (!allowed.has(chargeType)) {
       throw Errors.InvalidRequest(`Invalid chargeType: ${line.chargeType}`);
     }
-    const amountCents = Number(line.amountCents);
+    const billingMethod = ['FIXED', 'METERED', 'MANUAL'].includes(line.billingMethod)
+      ? line.billingMethod : 'FIXED';
+    const amountCents = Number(line.amountCents ?? 0);
     if (!Number.isSafeInteger(amountCents) || amountCents < 0) {
       throw Errors.InvalidRequest('Billing line amountCents must be a non-negative safe integer');
     }
-    if (amountCents === 0) continue;
+    if (billingMethod === 'FIXED' && amountCents === 0) continue;
+    if (billingMethod !== 'FIXED' && !['WATER', 'ELECTRICITY'].includes(chargeType)) {
+      throw Errors.InvalidRequest('Metered or manual billing lines must be WATER or ELECTRICITY');
+    }
     let description = String(line.description || chargeType).trim();
     if (!description) throw Errors.InvalidRequest('Billing line description/label is required');
     if (chargeType === 'OTHER') {
@@ -48,7 +53,14 @@ function normalizeBillingLines(raw, defaultRentCents, defaultDueDay) {
     if (dueDay != null) {
       dueDay = Math.min(31, Math.max(1, Math.trunc(dueDay)));
     }
-    lines.push({ chargeType, description, amountCents, dueDay });
+    lines.push({
+      chargeType,
+      description,
+      amountCents,
+      dueDay,
+      billingMethod,
+      unitLabel: line.unitLabel ? String(line.unitLabel).trim().slice(0, 40) : null,
+    });
   }
   return lines;
 }
@@ -297,7 +309,7 @@ export const houseTypeService = {
       const periodRows = periodCharges.filter((charge) => categoryOf(charge) === category);
       const openRows = openCharges.filter((charge) => categoryOf(charge) === category);
       return {
-        billedCents: periodRows.reduce((sum, charge) => sum + (charge.amountDueCents || 0), 0),
+        billedCents: periodRows.reduce((sum, charge) => sum + (charge.amountDueCents || 0) + (charge.adjustmentCents || 0), 0),
         collectedCents: periodRows.reduce((sum, charge) => sum + (charge.amountPaidCents || 0), 0),
         outstandingCents: openRows.reduce((sum, charge) => sum + Math.max(charge.balanceCents || 0, 0), 0),
         overpaidCreditCents: openRows.reduce((sum, charge) => sum + Math.max(-(charge.balanceCents || 0), 0), 0),
@@ -309,7 +321,7 @@ export const houseTypeService = {
     const unattributedFinancials = summarize('unattributed');
     const orphanedFinancials = summarize('orphaned');
     const allHouseHistory = {
-      billedCents: periodCharges.reduce((sum, charge) => sum + (charge.amountDueCents || 0), 0),
+      billedCents: periodCharges.reduce((sum, charge) => sum + (charge.amountDueCents || 0) + (charge.adjustmentCents || 0), 0),
       collectedCents: periodCharges.reduce((sum, charge) => sum + (charge.amountPaidCents || 0), 0),
       outstandingCents: openCharges.reduce((sum, charge) => sum + Math.max(charge.balanceCents || 0, 0), 0),
       overpaidCreditCents: openCharges.reduce((sum, charge) => sum + Math.max(-(charge.balanceCents || 0), 0), 0),
@@ -329,7 +341,7 @@ export const houseTypeService = {
         const pRows = periodCharges.filter((charge) => houseCategory(charge) && categoryOf(charge) === category);
         const oRows = openCharges.filter((charge) => houseCategory(charge) && categoryOf(charge) === category);
         return {
-          billedCents: pRows.reduce((sum, charge) => sum + (charge.amountDueCents || 0), 0),
+          billedCents: pRows.reduce((sum, charge) => sum + (charge.amountDueCents || 0) + (charge.adjustmentCents || 0), 0),
           collectedCents: pRows.reduce((sum, charge) => sum + (charge.amountPaidCents || 0), 0),
           outstandingCents: oRows.reduce((sum, charge) => sum + Math.max(charge.balanceCents || 0, 0), 0),
           overpaidCreditCents: oRows.reduce((sum, charge) => sum + Math.max(-(charge.balanceCents || 0), 0), 0),

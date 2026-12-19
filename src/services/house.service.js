@@ -10,6 +10,8 @@ import { Tenant } from '../models/Tenant.js';
 import { RentCharge } from '../models/RentCharge.js';
 import { HouseBillingConfig } from '../models/HouseBillingConfig.js';
 import { AuditLog } from '../models/AuditLog.js';
+import { Payment } from '../models/Payment.js';
+import { UtilityReading } from '../models/UtilityReading.js';
 import { Errors } from '../utils/errors.js';
 import { paginationParams, paginatedResponse } from '../utils/pagination.js';
 import { estateFilterClause } from '../utils/estateFilter.js';
@@ -26,7 +28,7 @@ async function balanceForHouse(clientId, houseId) {
   let outstandingCents = 0;
   let currentPeriodOutstandingCents = 0;
   for (const c of charges) {
-    billedCents += c.amountDueCents || 0;
+    billedCents += (c.amountDueCents || 0) + (c.adjustmentCents || 0);
     paidCents += c.amountPaidCents || 0;
     outstandingCents += Math.max(c.balanceCents || 0, 0);
     if (c.period === period) currentPeriodOutstandingCents += Math.max(c.balanceCents || 0, 0);
@@ -72,10 +74,27 @@ export const houseService = {
   async list(clientId, estateFilter, query) {
     const { page, limit, skip } = paginationParams(query);
     const filter = { clientId, ...estateFilterClause(estateFilter) };
-    if (query.status) filter.status = query.status;
+
+    // Active/inactive filtering is opt-in; omitting isActive returns every
+    // house (active and inactive) so inactive records are never silently hidden.
+    const activeParam = query.isActive;
+    const requestedActive = activeParam === true || activeParam === 'true'
+      ? true
+      : activeParam === false || activeParam === 'false'
+        ? false
+        : null;
+    if (requestedActive === true) filter.isActive = { $ne: false };
+    if (requestedActive === false) filter.isActive = false;
+
+    if (query.status === 'inactive') filter.isActive = false;
+    else if (query.status) filter.status = query.status;
     if (query.estateId) filter.estateId = query.estateId;
     if (query.houseTypeId) filter.houseTypeId = query.houseTypeId;
     if (query.search) filter.houseNumber = new RegExp(escapeRegex(query.search), 'i');
+
+    if (requestedActive === false && (query.status === 'vacant' || query.status === 'occupied')) {
+      return paginatedResponse([], 0, { page, limit });
+    }
 
     if (query.status === 'vacant') {
       const activeTenancyHouseIds = await Tenancy.distinct('houseId', {
@@ -172,7 +191,7 @@ export const houseService = {
           {
             $group: {
               _id: '$houseId',
-              billedCents: { $sum: '$amountDueCents' },
+              billedCents: { $sum: { $add: ['$amountDueCents', { $ifNull: ['$adjustmentCents', 0] }] } },
               paidCents: { $sum: '$amountPaidCents' },
               outstandingCents: { $sum: { $max: ['$balanceCents', 0] } },
               currentPeriodOutstandingCents: {
@@ -200,8 +219,16 @@ export const houseService = {
     const enriched = items.map((h) => {
       const tenant = h.tenantId ? tenantMap.get(String(h.tenantId)) : null;
       const ht = h.houseTypeId ? typeMap.get(String(h.houseTypeId)) : null;
+      const occupancyState = h.isActive === false
+        ? 'INACTIVE'
+        : h.status === 'occupied'
+          ? 'OCCUPIED'
+          : 'VACANT';
       return {
         ...h,
+        isActive: h.isActive !== false,
+        occupancyState,
+        state: occupancyState,
         houseType: ht ? { _id: ht._id, name: ht.name } : null,
         tenant: tenant
           ? { _id: tenant._id, name: tenant.name, phone: tenant.phone, status: tenant.status }
@@ -349,15 +376,31 @@ export const houseService = {
     }).lean();
     if (!house) throw Errors.HouseNotFound();
 
-    const [estate, houseType, tenant, balance, billingConfigs] = await Promise.all([
+    const [estate, houseType, tenant, balance, billingConfigs, tenancies, charges, readings, payments] = await Promise.all([
       Estate.findOne({ _id: house.estateId, clientId }).lean(),
       house.houseTypeId
         ? HouseType.findOne({ _id: house.houseTypeId, clientId }).lean()
         : null,
       house.tenantId ? Tenant.findOne({ _id: house.tenantId, clientId }).lean() : null,
       balanceForHouse(clientId, house._id),
-      HouseBillingConfig.find({ clientId, houseId: house._id }).lean(),
+      HouseBillingConfig.find({ clientId, houseId: house._id }).sort({ chargeType: 1, effectiveFrom: -1 }).lean(),
+      Tenancy.find({ clientId, houseId: house._id }).sort({ startAt: -1 }).limit(30).lean(),
+      RentCharge.find({ clientId, houseId: house._id }).sort({ period: -1, dueDate: -1 }).limit(120).lean(),
+      UtilityReading.find({ clientId, houseId: house._id }).sort({ period: -1, createdAt: -1 }).limit(80).lean(),
+      Payment.find({ clientId, houseId: house._id, status: 'CONFIRMED' })
+        .sort({ paymentDate: -1 }).limit(60).lean(),
     ]);
+
+    const tenantIds = [...new Set([
+      ...tenancies.map((t) => t.tenantId),
+      ...payments.map((p) => p.tenantId),
+      ...charges.map((c) => c.tenantId),
+    ].filter(Boolean).map(String))];
+    const tenantDocs = tenantIds.length
+      ? await Tenant.find({ _id: { $in: tenantIds }, clientId }).select('_id name phone status').lean()
+      : [];
+    const tenantMap = new Map(tenantDocs.map((t) => [String(t._id), t]));
+    const resolvedTenant = tenant || (house.tenantId ? tenantMap.get(String(house.tenantId)) : null) || null;
 
     const activity = await AuditLog.find({
       clientId,
@@ -378,15 +421,272 @@ export const houseService = {
         a.metadata?.houseId === String(house._id)
     );
 
+    const tenancyRows = tenancies.map((t) => {
+      const tDoc = t.tenantId ? tenantMap.get(String(t.tenantId)) : null;
+      return {
+        _id: t._id,
+        tenantId: t.tenantId,
+        tenantName: tDoc?.name || null,
+        tenantPhone: tDoc?.phone || null,
+        status: t.status,
+        startAt: t.startAt,
+        endAt: t.endAt || null,
+        closeReason: t.closeReason || null,
+        isCurrent: t.status === 'ACTIVE',
+      };
+    });
+    const currentTenancy = tenancyRows.find((t) => t.isCurrent) || null;
+    const tenancyTenantMap = new Map(tenancies.map((t) => [String(t._id), t.tenantId]));
+
+    const previousTenancies = tenancyRows.filter((t) => t.status !== 'ACTIVE');
+
+    const chargeRows = charges.map((c) => ({
+      _id: c._id,
+      period: c.period,
+      chargeType: c.chargeType,
+      description: c.description || '',
+      status: c.status,
+      amountDueCents: c.amountDueCents,
+      adjustmentCents: c.adjustmentCents || 0,
+      netDueCents: (c.amountDueCents || 0) + (c.adjustmentCents || 0),
+      amountPaidCents: c.amountPaidCents || 0,
+      balanceCents: c.balanceCents,
+      dueDate: c.dueDate || null,
+      billingMethod: c.billingMethod || 'FIXED',
+      utilityType: c.utilityType || null,
+      unitLabel: c.unitLabel || null,
+      readingMilli: c.readingMilli ?? null,
+      previousReadingMilli: c.previousReadingMilli ?? null,
+      consumptionMilli: c.consumptionMilli ?? null,
+      rateMilliCentsPerUnit: c.rateMilliCentsPerUnit ?? null,
+      rateEffectiveFromPeriod: c.rateEffectiveFromPeriod ?? null,
+      rateVersion: c.rateVersion ?? null,
+      tenancyId: c.tenancyId || null,
+      tenantId: c.tenantId || null,
+      tenantName: c.tenantId ? tenantMap.get(String(c.tenantId))?.name || null : null,
+      isCurrentTenancy: Boolean(c.tenancyId && currentTenancy && String(c.tenancyId) === String(currentTenancy._id)),
+      attribution: !c.tenancyId
+        ? 'UNATTRIBUTED_LEGACY'
+        : currentTenancy && String(c.tenancyId) === String(currentTenancy._id)
+          ? 'CURRENT_TENANCY'
+          : 'PREVIOUS_TENANCY',
+    }));
+
+    const currentPeriod = dateUtil.currentPeriod();
+    let billedCents = 0;
+    let paidCents = 0;
+    let outstandingCents = 0;
+    let overdueCents = 0;
+    const now = new Date();
+    for (const c of chargeRows) {
+      billedCents += c.netDueCents;
+      paidCents += c.amountPaidCents;
+      const open = Math.max(c.balanceCents || 0, 0);
+      outstandingCents += open;
+      if (open > 0 && c.dueDate && new Date(c.dueDate) < now) overdueCents += open;
+    }
+
+    const readingRows = readings.map((r) => ({
+      _id: r._id,
+      utilityType: r.utilityType,
+      period: r.period,
+      kind: r.kind,
+      status: r.status,
+      tenancyId: r.tenancyId,
+      tenantName: tenantMap.get(String(tenancyTenantMap.get(String(r.tenancyId)) || ''))?.name || null,
+      readingMilli: r.readingMilli,
+      previousReadingMilli: r.previousReadingMilli ?? null,
+      consumptionMilli: r.consumptionMilli ?? null,
+      readingAt: r.readingAt || null,
+      approvedAt: r.approvedAt || null,
+      note: r.note || '',
+      reason: r.reason || '',
+      createdAt: r.createdAt,
+    }));
+    const pendingReadings = readingRows.filter((r) => r.status === 'RECORDED');
+    const latestApprovedByType = {};
+    for (const r of readingRows) {
+      if (r.status !== 'APPROVED') continue;
+      if (!latestApprovedByType[r.utilityType]) latestApprovedByType[r.utilityType] = r;
+    }
+
+    // Outstanding reading work: pending approvals plus missing approved readings
+    // for current-period metered utility lines configured on this house.
+    const expectedMeteredTypes = [...new Set(
+      billingConfigs
+        .filter((c) => c.isActive !== false && c.billingMethod === 'METERED'
+          && (c.chargeType === 'WATER' || c.chargeType === 'ELECTRICITY'))
+        .map((c) => c.chargeType)
+    )];
+    const outstandingReadings = [];
+    for (const r of pendingReadings) {
+      outstandingReadings.push({
+        utilityType: r.utilityType,
+        period: r.period,
+        reason: 'PENDING_APPROVAL',
+        readingId: r._id,
+        readingMilli: r.readingMilli,
+      });
+    }
+    for (const utilityType of expectedMeteredTypes) {
+      const hasApprovedCurrent = readingRows.some(
+        (r) => r.utilityType === utilityType && r.period === currentPeriod
+          && r.status === 'APPROVED' && (r.kind === 'REGULAR' || r.kind === 'CLOSING')
+      );
+      if (!hasApprovedCurrent && !pendingReadings.some((r) => r.utilityType === utilityType && r.period === currentPeriod)) {
+        outstandingReadings.push({
+          utilityType,
+          period: currentPeriod,
+          reason: 'MISSING_APPROVED_READING',
+          readingId: null,
+          readingMilli: null,
+        });
+      }
+    }
+
+    const paymentRows = payments.map((p) => ({
+      _id: p._id,
+      origin: p.origin,
+      status: p.status,
+      amountCents: p.amountCents,
+      paymentDate: p.paymentDate,
+      paymentReference: p.paymentReference || null,
+      tenderMethod: p.tenderMethod || null,
+      receiptReference: p.evidenceReference || null,
+      tenantId: p.tenantId || null,
+      tenantName: p.tenantId ? tenantMap.get(String(p.tenantId))?.name || null : null,
+      tenancyId: p.tenancyId || null,
+      period: p.period || null,
+      isCurrentTenancy: Boolean(p.tenancyId && currentTenancy && String(p.tenancyId) === String(currentTenancy._id)),
+    }));
+
+    const isUtilityCharge = (c) => c.chargeType === 'WATER' || c.chargeType === 'ELECTRICITY';
+    const utilityCharges = chargeRows.filter(isUtilityCharge);
+    const currentUtilityCharges = utilityCharges.filter((c) => c.period === currentPeriod);
+    const totalsFor = (rows) => ({
+      billedCents: rows.reduce((sum, c) => sum + c.netDueCents, 0),
+      paidCents: rows.reduce((sum, c) => sum + c.amountPaidCents, 0),
+      outstandingCents: rows.reduce((sum, c) => sum + Math.max(c.balanceCents || 0, 0), 0),
+      chargeCount: rows.length,
+    });
+    const utilityTypeSummary = (type) => {
+      const rows = currentUtilityCharges.filter((c) => c.chargeType === type);
+      const typeReadings = readingRows.filter((r) => r.utilityType === type);
+      return {
+        utilityType: type,
+        ...totalsFor(rows),
+        approvedReadings: typeReadings.filter((r) => r.status === 'APPROVED').length,
+        pendingReadings: typeReadings.filter((r) => r.status === 'RECORDED').length,
+        readingCount: typeReadings.length,
+      };
+    };
+    const otherChargeRows = chargeRows.filter((c) => c.chargeType === 'OTHER');
+    const currentOtherCharges = otherChargeRows.filter((c) => c.period === currentPeriod);
+    const utilitySummary = {
+      scope: 'current_period',
+      period: currentPeriod,
+      ...totalsFor(currentUtilityCharges),
+      approvedReadingCount: readingRows.filter((r) => r.status === 'APPROVED').length,
+      pendingReadingCount: pendingReadings.length,
+      byType: {
+        WATER: utilityTypeSummary('WATER'),
+        ELECTRICITY: utilityTypeSummary('ELECTRICITY'),
+      },
+      other: { chargeType: 'OTHER', ...totalsFor(currentOtherCharges) },
+      allPeriods: {
+        scope: 'all_periods',
+        ...totalsFor(utilityCharges),
+        other: { chargeType: 'OTHER', ...totalsFor(otherChargeRows) },
+      },
+    };
+
+    const monthlyMap = new Map();
+    for (const c of chargeRows) {
+      const key = c.period || 'unknown';
+      const row = monthlyMap.get(key) || {
+        period: key,
+        billedCents: 0,
+        paidCents: 0,
+        outstandingCents: 0,
+        chargeCount: 0,
+        status: 'PAID',
+      };
+      row.billedCents += c.netDueCents;
+      row.paidCents += c.amountPaidCents;
+      row.outstandingCents += Math.max(c.balanceCents || 0, 0);
+      row.chargeCount += 1;
+      if (row.outstandingCents > 0) {
+        row.status = row.paidCents > 0 ? 'PARTIAL' : 'UNPAID';
+      }
+      monthlyMap.set(key, row);
+    }
+
+    const occupancyState = house.isActive === false
+      ? 'INACTIVE'
+      : (house.status === 'occupied' || currentTenancy || house.tenantId)
+        ? 'OCCUPIED'
+        : 'VACANT';
+
     return {
       ...house,
-      estate: estate ? { _id: estate._id, name: estate.name, address: estate.address } : null,
-      houseType: houseType ? { _id: houseType._id, name: houseType.name } : null,
-      tenant: tenant
-        ? { _id: tenant._id, name: tenant.name, phone: tenant.phone, status: tenant.status }
+      occupancyState,
+      state: occupancyState,
+      estate: estate
+        ? { _id: estate._id, name: estate.name, address: estate.address, currency: estate.currency, defaultDueDay: estate.defaultDueDay }
+        : null,
+      houseType: houseType
+        ? {
+            _id: houseType._id,
+            name: houseType.name,
+            defaultDueDay: houseType.defaultDueDay,
+            defaultRentCents: houseType.defaultRentCents,
+            billingSmsMode: houseType.billingSmsMode,
+          }
+        : null,
+      tenant: resolvedTenant
+        ? { _id: resolvedTenant._id, name: resolvedTenant.name, phone: resolvedTenant.phone, status: resolvedTenant.status }
         : null,
       balance,
+      totals: {
+        billedCents,
+        paidCents,
+        outstandingCents,
+        overdueCents,
+        currentPeriodOutstandingCents: balance.currentPeriodOutstandingCents,
+        period: currentPeriod,
+      },
       billingConfigs,
+      fixedConfigs: billingConfigs.filter((c) => c.isActive !== false && (c.billingMethod || 'FIXED') === 'FIXED'),
+      meteredConfigs: billingConfigs.filter((c) => c.isActive !== false && c.billingMethod === 'METERED'),
+      manualConfigs: billingConfigs.filter((c) => c.isActive !== false && c.billingMethod === 'MANUAL'),
+      tenancies: tenancyRows,
+      currentTenancy: currentTenancy
+        ? {
+            ...currentTenancy,
+            tenant: currentTenancy.tenantId
+              ? {
+                  _id: currentTenancy.tenantId,
+                  name: currentTenancy.tenantName,
+                  phone: currentTenancy.tenantPhone,
+                }
+              : null,
+          }
+        : null,
+      previousTenancies,
+      charges: chargeRows,
+      currentPeriodCharges: chargeRows.filter((c) => c.period === currentPeriod),
+      monthly: [...monthlyMap.values()].sort((a, b) => (a.period < b.period ? 1 : -1)).slice(0, 24),
+      readings: readingRows,
+      readingsSummary: {
+        total: readingRows.length,
+        approved: readingRows.filter((r) => r.status === 'APPROVED').length,
+        pending: pendingReadings.length,
+        rejected: readingRows.filter((r) => r.status === 'REJECTED').length,
+        latestByType: latestApprovedByType,
+      },
+      outstandingReadings,
+      payments: paymentRows,
+      utilitySummary,
       activity: houseActivity.slice(0, 20),
     };
   },

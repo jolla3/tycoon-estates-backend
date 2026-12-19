@@ -160,7 +160,7 @@ export async function runIntegrityVerifier({ clientId = null } = {}) {
         rentChargeId: String(c._id), amountPaidCents: c.amountPaidCents, allocationSum: paidSum,
       });
     }
-    const expectedBalance = c.amountDueCents - paidSum;
+    const expectedBalance = c.amountDueCents + (c.adjustmentCents || 0) - paidSum;
     if (c.balanceCents !== expectedBalance) {
       issue(issues, 'high', 'charge_balance_projection_mismatch', {
         rentChargeId: String(c._id), balanceCents: c.balanceCents, expected: expectedBalance,

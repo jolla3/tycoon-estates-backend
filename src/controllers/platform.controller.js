@@ -80,6 +80,17 @@ export const platformController = {
     }
   },
 
+  async repairClientSubscription(req, res, next) {
+    try {
+      const sub = await platformService.repairClientSubscription(
+        req.params.clientId, req.body || {}, req.currentUser, meta(req)
+      );
+      apiResponse.success(res, sub, 'Subscription repaired', 201);
+    } catch (err) {
+      next(err);
+    }
+  },
+
   async entitlementInventory(req, res, next) {
     try {
       apiResponse.success(res, await platformService.entitlementInventory(req.query));

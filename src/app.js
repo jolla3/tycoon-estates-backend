@@ -9,7 +9,7 @@ import MongoStore from 'connect-mongo';
 import cookieParser from 'cookie-parser';
 import swaggerUi from 'swagger-ui-express';
 
-import { env, isProduction, isCrossSiteFrontend } from './config/environment.js';
+import { env, isProduction, isCrossSiteFrontend, apiDocsAllowed } from './config/environment.js';
 import { helmetMiddleware, corsMiddleware } from './config/security.js';
 import { isDatabaseReady, supportsMongoTransactions } from './config/database.js';
 import { checkRedisHealth } from './config/redis.js';
@@ -23,10 +23,32 @@ import webhookRoutes from './routes/webhook.routes.js';
 import darajaWebhookRoutes from './routes/darajaWebhook.routes.js';
 import mpesaPublicRoutes from './routes/mpesaPublic.routes.js';
 import { openApiSpec } from './docs/openapi.js';
+import { areFinancialIndexesReady, getV2IndexReadinessReport } from './utils/ensureIndexes.js';
 
 // Track per-app Mongo-backed session stores so their owning process can
 // close every MongoClient during orderly shutdown (including Jest teardown).
 const appSessionStores = new Set();
+
+export async function checkSessionStoreReady(store, timeoutMs = 800) {
+  if (!store || typeof store.collectionP?.then !== 'function') return false;
+  let timer;
+  try {
+    await Promise.race([
+      store.collectionP
+        .then((collection) => collection.findOne({}, { projection: { _id: 1 } }))
+        .then(() => true),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('session store probe timeout')), timeoutMs);
+        if (typeof timer.unref === 'function') timer.unref();
+      }),
+    ]);
+    return true;
+  } catch {
+    return false;
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export async function closeAppSessionStores() {
   const failures = [];
@@ -137,7 +159,10 @@ export function createApp() {
   app.use('/api/v1/webhooks', darajaWebhookRoutes); // G5.3 Daraja C2B/Pull callbacks
   app.use('/api/v1', csrfProtection, apiRoutes);
 
-  app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
+  // API reference is not exposed in production unless explicitly opted in.
+  if (apiDocsAllowed()) {
+    app.use('/api-docs', swaggerUi.serve, swaggerUi.setup(openApiSpec));
+  }
 
   // Section 27: readiness (liveness /health is registered earlier, before /api/v1).
   app.get('/ready', async (_req, res) => {
@@ -145,12 +170,23 @@ export function createApp() {
     const redisResult = await checkRedisHealth(400);
     const redis = redisResult.status === 'healthy';
     const txSupport = supportsMongoTransactions();
-    const ready = mongo && redis;
+    const financialIndexes = areFinancialIndexesReady();
+    const v2Report = getV2IndexReadinessReport();
+    const sessionStoreReady = await checkSessionStoreReady(app.locals.sessionStore);
+    const ready = mongo && redis && financialIndexes && sessionStoreReady;
     res.status(ready ? 200 : 503).json({
       status: ready ? 'ready' : 'not_ready',
       mongo: mongo ? 'ready' : 'not_ready',
       redis: redis ? 'ready' : 'not_ready',
       redisLatencyMs: redisResult.latencyMs ?? null,
+      financialIndexes: financialIndexes ? 'ready' : 'not_ready',
+      v2Indexes: v2Report ? (v2Report.aligned ? 'ready' : 'not_ready') : 'not_checked',
+      v2IndexesDetail: v2Report ? {
+        reason: v2Report.reason || null,
+        missing: v2Report.missing || [],
+        misconfigured: v2Report.misconfigured || [],
+      } : null,
+      sessionStore: sessionStoreReady ? 'ready' : 'not_ready',
       // true | false | null (unknown) — standalone Mongo cannot run financial transactions
       mongoTransactionsSupported: txSupport,
     });

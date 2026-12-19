@@ -11,6 +11,8 @@ const router = Router();
 const billingLine = z.object({
   chargeType: z.enum(['RENT', 'WATER', 'ELECTRICITY', 'OTHER']),
   description: z.string().max(200).optional(),
+  billingMethod: z.enum(['FIXED', 'METERED', 'MANUAL']).optional(),
+  unitLabel: z.string().max(40).optional(),
   amountCents: z.coerce.number().int().min(0),
   dueDay: z.coerce.number().int().min(1).max(31).optional(),
 });

@@ -235,6 +235,7 @@ export const rentService = {
 
     let created = 0;
     let eligibleTenancies = 0;
+    let overlapExcluded = 0;
     const excludedTenancyIds = [];
     const tenantIdsForCredit = new Set();
     const chargePeriods = new Set();
@@ -244,6 +245,7 @@ export const rentService = {
         let committedCreated = 0;
         let committedEligible = false;
         let committedDueCycleExcluded = false;
+        let committedOverlapExcluded = false;
         let committedPeriod = null;
         await session.withTransaction(async () => {
           const tenancy = await Tenancy.findOne({
@@ -292,8 +294,24 @@ export const rentService = {
             selectedPlan = nextPlan;
           }
 
+          // Enforce one billable tenancy per house + period before creating anything.
+          const overlapping = await Tenancy.find({
+            clientId, estateId, houseId: house._id,
+            status: { $in: ['ACTIVE', 'CLOSED'] },
+            _id: { $ne: tenancy._id },
+          }).session(session).lean();
+          const selectedDueDay = resolveDueDay(
+            house, selectedPlan.estate || estate,
+            selectedPlan.lines.find((line) => line.chargeType === 'RENT')?.dueDay
+          );
+          if (overlapping.some((other) => isTenancyEligibleForPeriod(other, selectedPeriod, selectedDueDay))) {
+            committedOverlapExcluded = true;
+            return;
+          }
+
           let attemptCreated = 0;
           for (const line of selectedPlan.lines) {
+            if ((line.billingMethod || 'FIXED') !== 'FIXED') continue;
             if (!line.amountCents || line.amountCents <= 0) continue;
             const result = await ensureChargeAndLedger({
               clientId,
@@ -318,6 +336,9 @@ export const rentService = {
           eligibleTenancies += 1;
           chargePeriods.add(committedPeriod);
           if (candidateTenancy.tenantId) tenantIdsForCredit.add(String(candidateTenancy.tenantId));
+        } else if (committedOverlapExcluded) {
+          overlapExcluded += 1;
+          excludedTenancyIds.push(String(candidateTenancy._id));
         } else if (committedDueCycleExcluded) {
           excludedTenancyIds.push(String(candidateTenancy._id));
         }
@@ -369,6 +390,7 @@ export const rentService = {
       chargePeriods: orderedChargePeriods,
       eligibleTenancies,
       dueCycleExcluded,
+      overlapExcluded,
       // Retained temporarily for existing API consumers; this now means
       // tenancies excluded from the selected due-day cycle, not proration.
       partialPeriodExcluded: dueCycleExcluded,
@@ -412,6 +434,7 @@ export const rentService = {
 
       const charges = [];
       for (const line of lines) {
+        if ((line.billingMethod || 'FIXED') !== 'FIXED') continue;
         if (!line.amountCents || line.amountCents <= 0) continue;
         const { charge } = await ensureChargeAndLedger({
           clientId,
@@ -679,7 +702,8 @@ export const rentService = {
     const byPeriod = new Map();
 
     for (const c of charges) {
-      billedCents += c.amountDueCents || 0;
+      const netDueCents = (c.amountDueCents || 0) + (c.adjustmentCents || 0);
+      billedCents += netDueCents;
       paidFromChargesCents += c.amountPaidCents || 0;
       const bal = c.balanceCents || 0;
       if (c.period < period && bal > 0) overdueCents += bal;
@@ -694,7 +718,7 @@ export const rentService = {
         charges: [],
         byTenancy: {},
       };
-      row.billedCents += c.amountDueCents || 0;
+      row.billedCents += netDueCents;
       row.paidCents += c.amountPaidCents || 0;
       row.outstandingCents += bal;
       const tid = c.tenancyId ? String(c.tenancyId) : 'unattributed';
@@ -703,11 +727,22 @@ export const rentService = {
         chargeType: c.chargeType,
         description: c.description,
         amountDueCents: c.amountDueCents,
+        adjustmentCents: c.adjustmentCents || 0,
+        netDueCents,
         amountPaidCents: c.amountPaidCents,
         balanceCents: c.balanceCents,
         status: c.status,
         dueDate: c.dueDate,
         tenancyId: c.tenancyId || null,
+        billingMethod: c.billingMethod || 'FIXED',
+        utilityType: c.utilityType || null,
+        unitLabel: c.unitLabel || null,
+        readingMilli: c.readingMilli ?? null,
+        previousReadingMilli: c.previousReadingMilli ?? null,
+        consumptionMilli: c.consumptionMilli ?? null,
+        rateMilliCentsPerUnit: c.rateMilliCentsPerUnit ?? null,
+        rateEffectiveFromPeriod: c.rateEffectiveFromPeriod ?? null,
+        rateVersion: c.rateVersion ?? null,
       });
       byPeriod.set(key, row);
     }
@@ -778,6 +813,7 @@ export const rentService = {
       unpaid: 0,
       expectedCents: 0,
       collectedCents: 0,
+      adjustmentsCents: 0,
       byChargeType: {},
     };
 
@@ -785,13 +821,17 @@ export const rentService = {
     for (const c of charges) {
       const type = c.chargeType || 'RENT';
       if (!summary.byChargeType[type]) {
-        summary.byChargeType[type] = { billedCents: 0, paidCents: 0, outstandingCents: 0 };
+        summary.byChargeType[type] = { billedCents: 0, adjustmentsCents: 0, paidCents: 0, outstandingCents: 0 };
       }
-      summary.byChargeType[type].billedCents += c.amountDueCents;
+      const adjustmentCents = c.adjustmentCents || 0;
+      const netDueCents = (c.amountDueCents || 0) + adjustmentCents;
+      summary.byChargeType[type].billedCents += netDueCents;
+      summary.byChargeType[type].adjustmentsCents += adjustmentCents;
       summary.byChargeType[type].paidCents += c.amountPaidCents;
       summary.byChargeType[type].outstandingCents += Math.max(c.balanceCents, 0);
 
-      summary.expectedCents += c.amountDueCents;
+      summary.expectedCents += netDueCents;
+      summary.adjustmentsCents += adjustmentCents;
       summary.collectedCents += c.amountPaidCents;
 
       const hid = String(c.houseId);

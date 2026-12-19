@@ -12,3 +12,12 @@ export function estateFilterClause(estateFilter) {
   if (Array.isArray(estateFilter)) return { estateId: { $in: estateFilter } };
   return { estateId: estateFilter };
 }
+
+/** True when `estateId` falls inside the request's enforced estate scope. */
+export function isEstateInScope(estateFilter, estateId) {
+  if (!estateFilter) return true;
+  if (!estateId) return false;
+  const id = String(estateId);
+  if (Array.isArray(estateFilter)) return estateFilter.some((value) => String(value) === id);
+  return String(estateFilter) === id;
+}

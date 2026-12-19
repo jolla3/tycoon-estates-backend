@@ -20,6 +20,7 @@ import houseTypeRoutes from './houseType.routes.js';
 import billingRoutes from './billing.routes.js';
 import mpesaCollectionRoutes from './mpesaCollection.routes.js';
 import mpesaTransactionRoutes from './mpesaTransaction.routes.js';
+import billingWorkflowRoutes from './billingWorkflow.routes.js';
 
 const router = Router();
 
@@ -42,5 +43,7 @@ router.use('/house-types', houseTypeRoutes);
 router.use('/billing', billingRoutes);
 router.use('/mpesa-collection', mpesaCollectionRoutes);
 router.use('/mpesa-transactions', mpesaTransactionRoutes);
+// V2 workflow paths are rooted at /api/v1 (readings, utility-rates, statements, settings).
+router.use('/', billingWorkflowRoutes);
 
 export default router;
