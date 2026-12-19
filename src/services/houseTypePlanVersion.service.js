@@ -43,7 +43,10 @@ export async function appendHouseTypePlanVersion({
     lineId: String(line.lineId || `${line.chargeType}:${String(line.description || '').trim()}`),
     chargeType: line.chargeType,
     description: String(line.description || line.chargeType || '').trim(),
-    amountCents: line.amountCents,
+    billingMethod: ['FIXED', 'METERED', 'MANUAL'].includes(line.billingMethod)
+      ? line.billingMethod : 'FIXED',
+    unitLabel: line.unitLabel ? String(line.unitLabel).trim().slice(0, 40) : null,
+    amountCents: line.amountCents ?? 0,
     dueDay: line.dueDay ?? null,
   }));
   let record;

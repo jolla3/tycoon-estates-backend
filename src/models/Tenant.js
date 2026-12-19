@@ -12,6 +12,9 @@ const TenantSchema = new Schema(
     status: { type: String, enum: ['active', 'moved_out'], default: 'active' },
     moveInDate: Date,
     moveOutDate: Date,
+    // Stored communication preference; policy for automatic enforcement remains isolated.
+    smsOptOut: { type: Boolean, default: false },
+    smsOptOutAt: { type: Date, default: null },
     // G5 non-monetary CAS token that serializes Tenant-level credit writers. NOT a balance.
     creditRev: { type: Number, default: 0, min: 0 },
   },

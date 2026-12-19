@@ -80,15 +80,16 @@ async function postEntry(payload, { session } = {}) {
   assertSign(accountCategory, entryType, amountCents);
 
   const requiresTenancy = accountCategory === 'RENT'
-    && (entryType === 'CHARGE' || entryType === 'PAYMENT');
+    && (entryType === 'CHARGE' || entryType === 'PAYMENT' || entryType === 'MANUAL_ADJUSTMENT'
+      || entryType === 'SETTLEMENT');
   if (requiresTenancy && !tenancyId) {
-    throw new Error('tenancyId is required for RENT CHARGE and PAYMENT ledger entries');
+    throw new Error('tenancyId is required for RENT CHARGE, PAYMENT, SETTLEMENT and MANUAL_ADJUSTMENT ledger entries');
   }
   if (requiresTenancy && !session) {
-    throw new Error('RENT CHARGE and PAYMENT Ledger entries require a MongoDB transaction');
+    throw new Error('RENT CHARGE, PAYMENT, SETTLEMENT and MANUAL_ADJUSTMENT Ledger entries require a MongoDB transaction');
   }
   if (requiresTenancy && (!referenceType || !referenceId)) {
-    throw new Error('RENT CHARGE and PAYMENT Ledger entries require an exact source reference');
+    throw new Error('RENT CHARGE, PAYMENT, SETTLEMENT and MANUAL_ADJUSTMENT Ledger entries require an exact source reference');
   }
 
   const sameId = (a, b) => (a == null && b == null)

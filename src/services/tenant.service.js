@@ -10,6 +10,10 @@ import { ManualReceipt } from '../models/ManualReceipt.js';
 import { Tenancy } from '../models/Tenancy.js';
 import { TenantCreditMovement } from '../models/TenantCreditMovement.js';
 import { Ledger } from '../models/Ledger.js';
+import { BillingStatement } from '../models/BillingStatement.js';
+import { ChargeAdjustment } from '../models/ChargeAdjustment.js';
+import { UtilityReading } from '../models/UtilityReading.js';
+import { PaymentAllocation } from '../models/PaymentAllocation.js';
 import { creditBalanceCents } from './tenantCredit.service.js';
 import { Errors } from '../utils/errors.js';
 import { estateFilterClause } from '../utils/estateFilter.js';
@@ -57,6 +61,30 @@ async function buildAccount(clientId, tenant, charges, tenancyIds) {
   const houses = await House.find({ _id: { $in: houseIds }, clientId }).select('houseNumber').lean();
   const houseNo = new Map(houses.map((h) => [String(h._id), h.houseNumber]));
 
+  const allocationPaymentIds = [
+    ...receipts.flatMap((r) => (r.paymentIds || []).map(String)),
+    ...otherPayments.map((p) => String(p._id)),
+  ];
+  const allocationDocs = allocationPaymentIds.length
+    ? await PaymentAllocation.find({
+        clientId,
+        paymentId: { $in: [...new Set(allocationPaymentIds)] },
+      }).sort({ period: -1, chargeType: 1 }).lean()
+    : [];
+  const allocationsByPayment = new Map();
+  for (const a of allocationDocs) {
+    const key = String(a.paymentId);
+    if (!allocationsByPayment.has(key)) allocationsByPayment.set(key, []);
+    allocationsByPayment.get(key).push({
+      rentChargeId: String(a.rentChargeId),
+      amountCents: a.amountCents,
+      chargeType: a.chargeType,
+      period: a.period,
+      tenancyId: a.tenancyId ? String(a.tenancyId) : null,
+    });
+  }
+  const allocationsForPayments = (ids) => (ids || []).flatMap((id) => allocationsByPayment.get(String(id)) || []);
+
   const history = [];
   for (const r of receipts) {
     history.push({
@@ -75,6 +103,7 @@ async function buildAccount(clientId, tenant, charges, tenancyIds) {
       appliedToRentCents: r.receiptAppliedCents || 0,
       appliedFromCreditCents: r.creditAppliedCents || 0,
       newCreditCents: r.newCreditCents || 0,
+      allocations: allocationsForPayments(r.paymentIds),
     });
   }
   for (const p of otherPayments) {
@@ -94,6 +123,7 @@ async function buildAccount(clientId, tenant, charges, tenancyIds) {
       appliedToRentCents: p.amountCents,
       appliedFromCreditCents: 0,
       newCreditCents: 0,
+      allocations: allocationsForPayments([p._id]),
     });
   }
   const mpesaSurplus = movements.filter(
@@ -105,7 +135,7 @@ async function buildAccount(clientId, tenant, charges, tenancyIds) {
       paymentDate: m.createdAt, paymentDateLocal: null, reference: null, tenderMethod: 'MPESA',
       houseId: null, houseNumber: null, tenancyId: m.tenancyId ? String(m.tenancyId) : null,
       grossCents: m.amountCents, appliedToRentCents: 0, appliedFromCreditCents: 0,
-      newCreditCents: m.amountCents,
+      newCreditCents: m.amountCents, allocations: [],
     });
   }
   history.sort((a, b) => new Date(b.paymentDate) - new Date(a.paymentDate));
@@ -113,7 +143,7 @@ async function buildAccount(clientId, tenant, charges, tenancyIds) {
   const sum = (arr, f) => arr.reduce((t, x) => t + (f(x) || 0), 0);
   const receivedCents = sum(history, (h) => h.grossCents);
   const own = charges.filter((c) => tenancyIds.some((id) => String(id) === String(c.tenancyId)) || String(c.tenantId) === String(tenant._id));
-  const billedCents = sum(own, (c) => c.amountDueCents);
+  const billedCents = sum(own, (c) => (c.amountDueCents || 0) + (c.adjustmentCents || 0));
   const appliedToRentCents = sum(own, (c) => c.amountPaidCents);
   const outstandingCents = sum(own, (c) => Math.max(c.balanceCents || 0, 0));
   const appliedFromCreditCents = -sum(movements.filter((m) => m.movementType === 'CREDIT_APPLIED'), (m) => m.amountCents);
@@ -231,12 +261,16 @@ export const tenantService = {
       tenantId: tenant._id,
       estateId: tenant.estateId,
       status: { $in: ['ACTIVE', 'CLOSED'] },
-    }).select('_id houseId').lean();
+    }).sort({ startAt: -1 }).lean();
     const tenancyIds = ownTenancies.map((tenancy) => tenancy._id);
+    const tenancyHouseIds = [...new Set(ownTenancies.map((t) => String(t.houseId)))];
 
-    const [house, estate, charges, sms, activity, payments] = await Promise.all([
+    const [house, estate, tenancyHouses, charges, sms, activity, payments, statements, adjustments, utilityReadings] = await Promise.all([
       House.findOne({ _id: tenant.houseId, clientId }).lean(),
       Estate.findOne({ _id: tenant.estateId, clientId }).lean(),
+      tenancyHouseIds.length
+        ? House.find({ _id: { $in: tenancyHouseIds }, clientId }).select('_id houseNumber status houseTypeId isActive').lean()
+        : [],
       RentCharge.find({
         clientId,
         estateId: tenant.estateId,
@@ -250,33 +284,50 @@ export const tenantService = {
       SmsMessage.find({ clientId, tenantId: tenant._id }).select('+payloadEnvelope').sort({ createdAt: -1 }).limit(20).lean(),
       AuditLog.find({
         clientId,
-        resource: 'Tenant',
-        resourceId: tenant._id,
+        estateId: tenant.estateId,
+        $or: [
+          { resource: 'Tenant', resourceId: tenant._id },
+          { 'metadata.tenantId': tenant._id },
+          { 'metadata.tenantId': String(tenant._id) },
+          { 'metadata.tenancyId': { $in: tenancyIds } },
+          { 'metadata.tenancyId': { $in: tenancyIds.map(String) } },
+        ],
       })
         .sort({ createdAt: -1 })
-        .limit(20)
+        .limit(40)
         .lean(),
       Payment.find({ clientId, tenantId: tenant._id, status: 'CONFIRMED' })
         .sort({ paymentDate: -1 })
         .limit(50)
         .lean(),
+      BillingStatement.find({ clientId, tenancyId: { $in: tenancyIds } })
+        .sort({ period: -1, revision: -1 }).limit(24).lean(),
+      ChargeAdjustment.find({ clientId, tenancyId: { $in: tenancyIds } })
+        .sort({ createdAt: -1 }).limit(40).lean(),
+      UtilityReading.find({ clientId, estateId: tenant.estateId, tenancyId: { $in: tenancyIds } })
+        .sort({ period: -1, createdAt: -1 }).limit(60).lean(),
     ]);
+    const houseNoMap = new Map(tenancyHouses.map((h) => [String(h._id), h]));
+    const tenancyHouseById = new Map(ownTenancies.map((t) => [String(t._id), t.houseId]));
 
     let billedCents = 0;
     let paidFromChargesCents = 0;
     const byPeriod = new Map();
 
     for (const c of charges) {
-      billedCents += c.amountDueCents || 0;
+      const netDueCents = (c.amountDueCents || 0) + (c.adjustmentCents || 0);
+      billedCents += netDueCents;
       paidFromChargesCents += c.amountPaidCents || 0;
       const key = c.period || 'unknown';
       const row = byPeriod.get(key) || {
         period: key,
         billedCents: 0,
+        adjustmentsCents: 0,
         paidCents: 0,
         outstandingCents: 0,
       };
-      row.billedCents += c.amountDueCents || 0;
+      row.billedCents += netDueCents;
+      row.adjustmentsCents += c.adjustmentCents || 0;
       row.paidCents += c.amountPaidCents || 0;
       row.outstandingCents += Math.max(c.balanceCents || 0, 0);
       byPeriod.set(key, row);
@@ -308,6 +359,94 @@ export const tenantService = {
     const paidCents = paidFromChargesCents;
     const account = await buildAccount(clientId, tenant, charges, tenancyIds);
 
+    const tenancyRows = ownTenancies.map((t) => {
+      const h = houseNoMap.get(String(t.houseId));
+      return {
+        _id: t._id,
+        houseId: t.houseId,
+        houseNumber: h?.houseNumber || null,
+        houseStatus: h?.status || null,
+        houseActive: h?.isActive !== false,
+        status: t.status,
+        startAt: t.startAt,
+        endAt: t.endAt || null,
+        closeReason: t.closeReason || null,
+        isCurrent: t.status === 'ACTIVE',
+      };
+    });
+    const currentTenancy = tenancyRows.find((t) => t.isCurrent) || null;
+    // Only WATER and ELECTRICITY charge types are utility charges. OTHER
+    // (e.g. litter) is kept separate and never presented as a utility.
+    const mapChargeRow = (c) => ({
+      _id: c._id,
+      period: c.period,
+      chargeType: c.chargeType,
+      utilityType: c.utilityType || null,
+      description: c.description || '',
+      billingMethod: c.billingMethod || 'FIXED',
+      unitLabel: c.unitLabel || null,
+      amountDueCents: c.amountDueCents,
+      adjustmentCents: c.adjustmentCents || 0,
+      netDueCents: (c.amountDueCents || 0) + (c.adjustmentCents || 0),
+      amountPaidCents: c.amountPaidCents || 0,
+      balanceCents: c.balanceCents,
+      status: c.status,
+      readingMilli: c.readingMilli ?? null,
+      previousReadingMilli: c.previousReadingMilli ?? null,
+      consumptionMilli: c.consumptionMilli ?? null,
+    });
+    const utilityChargeRows = charges
+      .filter((c) => c.chargeType === 'WATER' || c.chargeType === 'ELECTRICITY')
+      .map(mapChargeRow);
+    const otherChargeRows = charges
+      .filter((c) => c.chargeType === 'OTHER')
+      .map(mapChargeRow);
+    const utilityReadingRows = utilityReadings.map((r) => {
+      const houseId = tenancyHouseById.get(String(r.tenancyId));
+      const h = houseId ? houseNoMap.get(String(houseId)) : null;
+      return {
+        _id: r._id,
+        houseId: r.houseId,
+        houseNumber: h?.houseNumber || null,
+        tenancyId: r.tenancyId,
+        utilityType: r.utilityType,
+        period: r.period,
+        kind: r.kind,
+        status: r.status,
+        readingMilli: r.readingMilli,
+        previousReadingMilli: r.previousReadingMilli ?? null,
+        consumptionMilli: r.consumptionMilli ?? null,
+        readingAt: r.readingAt || null,
+        approvedAt: r.approvedAt || null,
+        note: r.note || '',
+        reason: r.reason || '',
+        createdAt: r.createdAt,
+      };
+    });
+    const utilityTypeSummary = (type) => {
+      const rows = utilityChargeRows.filter((c) => c.chargeType === type);
+      const typeReadings = utilityReadingRows.filter((r) => r.utilityType === type);
+      return {
+        utilityType: type,
+        billedCents: rows.reduce((sum, c) => sum + c.netDueCents, 0),
+        paidCents: rows.reduce((sum, c) => sum + c.amountPaidCents, 0),
+        outstandingCents: rows.reduce((sum, c) => sum + Math.max(c.balanceCents || 0, 0), 0),
+        chargeCount: rows.length,
+        approvedReadings: typeReadings.filter((r) => r.status === 'APPROVED').length,
+        pendingReadings: typeReadings.filter((r) => r.status === 'RECORDED').length,
+        rejectedReadings: typeReadings.filter((r) => r.status === 'REJECTED').length,
+        readingCount: typeReadings.length,
+      };
+    };
+    const activityRows = activity.map((a) => ({
+      _id: a._id,
+      action: a.action,
+      resource: a.resource || null,
+      resourceId: a.resourceId ? String(a.resourceId) : null,
+      description: a.description || null,
+      createdAt: a.createdAt,
+    }));
+
     return {
       ...tenant,
       house: house
@@ -316,11 +455,86 @@ export const tenantService = {
             houseNumber: house.houseNumber,
             status: house.status,
             houseTypeId: house.houseTypeId,
+            isActive: house.isActive !== false,
           }
         : null,
-      estate: estate ? { _id: estate._id, name: estate.name, address: estate.address } : null,
+      estate: estate ? { _id: estate._id, name: estate.name, address: estate.address, currency: estate.currency } : null,
+      tenancies: tenancyRows,
+      currentTenancy,
+      previousTenancies: tenancyRows.filter((t) => t.status !== 'ACTIVE'),
+      statements: statements.map((st) => ({
+        _id: st._id,
+        tenancyId: st.tenancyId,
+        houseId: st.houseId,
+        period: st.period,
+        revision: st.revision,
+        reason: st.reason || 'INITIAL',
+        dueDate: st.dueDate || null,
+        totals: st.totals || null,
+        lineCount: Array.isArray(st.lineItems) ? st.lineItems.length : 0,
+        createdAt: st.createdAt,
+      })),
+      adjustments: adjustments.map((a) => ({
+        _id: a._id,
+        rentChargeId: a.rentChargeId,
+        tenancyId: a.tenancyId,
+        period: a.period,
+        direction: a.direction,
+        amountCents: a.amountCents,
+        appliedChargeCents: a.appliedChargeCents || 0,
+        creditCarryCents: a.creditCarryCents || 0,
+        reasonCode: a.reasonCode,
+        note: a.note || '',
+        status: a.status,
+        createdAt: a.createdAt,
+      })),
+      utilityReadings: utilityReadingRows,
+      utilityCharges: utilityChargeRows,
+      otherCharges: otherChargeRows,
+      utilitySummary: {
+        // Totals below cover every period; `currentPeriod` carries the current period slice.
+        scope: 'all_periods',
+        period: dateUtil.currentPeriod(),
+        approvedReadingCount: utilityReadingRows.filter((r) => r.status === 'APPROVED').length,
+        pendingReadingCount: utilityReadingRows.filter((r) => r.status === 'RECORDED').length,
+        rejectedReadingCount: utilityReadingRows.filter((r) => r.status === 'REJECTED').length,
+        readingCount: utilityReadingRows.length,
+        billedCents: utilityChargeRows.reduce((sum, c) => sum + c.netDueCents, 0),
+        paidCents: utilityChargeRows.reduce((sum, c) => sum + c.amountPaidCents, 0),
+        outstandingCents: utilityChargeRows.reduce((sum, c) => sum + Math.max(c.balanceCents || 0, 0), 0),
+        chargeCount: utilityChargeRows.length,
+        currentPeriod: (() => {
+          const period = dateUtil.currentPeriod();
+          const rows = utilityChargeRows.filter((c) => c.period === period);
+          return {
+            scope: 'current_period',
+            period,
+            billedCents: rows.reduce((sum, c) => sum + c.netDueCents, 0),
+            paidCents: rows.reduce((sum, c) => sum + c.amountPaidCents, 0),
+            outstandingCents: rows.reduce((sum, c) => sum + Math.max(c.balanceCents || 0, 0), 0),
+            chargeCount: rows.length,
+          };
+        })(),
+        byType: {
+          WATER: utilityTypeSummary('WATER'),
+          ELECTRICITY: utilityTypeSummary('ELECTRICITY'),
+        },
+        other: {
+          chargeType: 'OTHER',
+          billedCents: otherChargeRows.reduce((sum, c) => sum + c.netDueCents, 0),
+          paidCents: otherChargeRows.reduce((sum, c) => sum + c.amountPaidCents, 0),
+          outstandingCents: otherChargeRows.reduce((sum, c) => sum + Math.max(c.balanceCents || 0, 0), 0),
+          chargeCount: otherChargeRows.length,
+        },
+      },
+      smsPreference: {
+        smsOptOut: Boolean(tenant.smsOptOut),
+        smsOptOutAt: tenant.smsOptOutAt || null,
+        hasPhone: Boolean(tenant.phone),
+      },
       financials: {
         billedCents,
+        adjustmentsCents: charges.reduce((sum, c) => sum + (c.adjustmentCents || 0), 0),
         paidCents,
         outstandingCents: account.account.outstandingCents,
         knownArrearsCents,
@@ -357,10 +571,23 @@ export const tenantService = {
         _id: c._id,
         period: c.period,
         chargeType: c.chargeType,
+        description: c.description || '',
+        billingMethod: c.billingMethod || 'FIXED',
+        utilityType: c.utilityType || null,
+        unitLabel: c.unitLabel || null,
         amountDueCents: c.amountDueCents,
+        adjustmentCents: c.adjustmentCents || 0,
+        netDueCents: (c.amountDueCents || 0) + (c.adjustmentCents || 0),
         amountPaidCents: c.amountPaidCents,
         balanceCents: c.balanceCents,
         status: c.status,
+        dueDate: c.dueDate || null,
+        readingMilli: c.readingMilli ?? null,
+        previousReadingMilli: c.previousReadingMilli ?? null,
+        consumptionMilli: c.consumptionMilli ?? null,
+        rateMilliCentsPerUnit: c.rateMilliCentsPerUnit ?? null,
+        rateEffectiveFromPeriod: c.rateEffectiveFromPeriod ?? null,
+        rateVersion: c.rateVersion ?? null,
       })),
       smsHistory: sms.map((m) => {
         const protectedDetails = m.deliveryMode === 'G5_PROTECTED'
@@ -373,13 +600,18 @@ export const tenantService = {
           status: m.status,
           failureReason: m.failureReason || null,
           type: m.type,
+          notificationVersion: m.notificationVersion || null,
+          templateVersion: m.templateVersion || null,
+          statementId: m.statementId || null,
+          statementRevision: m.statementRevision ?? null,
+          segmentCount: m.segmentCount ?? null,
           deliveryMode: m.deliveryMode || 'STANDARD',
           dispatchMode: m.dispatchMode || 'ENABLED',
           createdAt: m.createdAt,
           sentAt: m.sentAt,
         };
       }),
-      activity,
+      activity: activityRows,
     };
   },
 

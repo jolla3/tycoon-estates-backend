@@ -33,6 +33,11 @@ jest.unstable_mockModule('../../../src/models/MpesaMerchantProfile.js', () => ({
     findOneAndUpdate: async () => null,
   },
 }));
+jest.unstable_mockModule('../../../src/services/platformIntegrations.service.js', () => ({
+  mappingsByProfile: async (profiles) => new Map(
+    profiles.map((p) => [String(p._id), [{ status: 'ACTIVE', estateEligible: true }]]),
+  ),
+}));
 jest.unstable_mockModule('../../../src/services/audit.service.js', () => ({ auditRequired }));
 jest.unstable_mockModule('../../../src/services/mpesa/darajaCallbackConfig.service.js', () => ({
   getCallbackConfig: () => ({

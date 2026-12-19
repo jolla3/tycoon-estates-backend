@@ -13,6 +13,8 @@ const router = Router();
 const billingConfigSchema = z.object({
   chargeType: z.enum(['RENT', 'WATER', 'ELECTRICITY', 'OTHER']),
   description: z.string().max(200).optional(),
+  billingMethod: z.enum(['FIXED', 'METERED', 'MANUAL']).optional(),
+  unitLabel: z.string().max(40).optional(),
   amountCents: z.coerce.number().int().min(0, 'amountCents must be a non-negative integer (cents)'),
   dueDay: z.preprocess(
     (v) => (v === '' || v === null || v === undefined ? undefined : v),

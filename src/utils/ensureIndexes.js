@@ -7,6 +7,7 @@ import { refreshBillingIndexReadiness, getBillingIndexReport } from './billingIn
 import { inspectHouseTypeIndexes } from './houseTypeIndexReadiness.js';
 import { inspectManualPaymentReferenceIndex } from './manualPaymentIndexReadiness.js';
 import { inspectDepositMovementIndex } from './depositMovementIndexReadiness.js';
+import { inspectV2Indexes, getV2IndexReport } from './v2IndexReadiness.js';
 import {
   provisionMpesaOperationalIndexes,
   inspectMpesaIndexes,
@@ -28,6 +29,10 @@ export function areFinancialIndexReportsAligned({
     && manualPaymentIndex?.aligned
     && depositMovementIndex?.aligned
   );
+}
+
+export function getV2IndexReadinessReport() {
+  return getV2IndexReport();
 }
 
 export function getFinancialIndexError() {
@@ -129,6 +134,14 @@ export async function ensureIndexes() {
       logger.warn(
         { billingReport: billing, houseTypeIndexReport: houseTypeIndexes, depositMovementIndex },
         `Financial posting disabled: ${readinessReasons.join('; ')}`
+      );
+    }
+
+    const v2Indexes = await inspectV2Indexes();
+    if (!v2Indexes?.aligned) {
+      logger.warn(
+        { reason: v2Indexes?.reason, missing: v2Indexes?.missing, misconfigured: v2Indexes?.misconfigured },
+        'V2 billing collection indexes not aligned — V2 financial writers stay disabled until migration completes'
       );
     }
 

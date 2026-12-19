@@ -48,6 +48,29 @@ export const smsController = {
     }
   },
 
+  async sendStatement(req, res, next) {
+    try {
+      const result = await smsService.sendStatement(
+        req.clientId,
+        {
+          tenantId: req.body.tenantId,
+          houseId: req.body.houseId,
+          period: req.body.period,
+          forceResend: Boolean(req.body.forceResend),
+        },
+        req.estateFilter
+      );
+      apiResponse.success(
+        res,
+        result,
+        result.reused ? 'Statement SMS already queued' : 'Statement SMS queued',
+        result.reused ? 200 : 202
+      );
+    } catch (err) {
+      next(err);
+    }
+  },
+
   async preview(req, res, next) {
     try {
       const data = await smsService.preview(req.clientId, { ...req.body, estateFilter: req.estateFilter });

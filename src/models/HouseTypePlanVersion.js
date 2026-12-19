@@ -7,7 +7,9 @@ const PlanLineSchema = new Schema({
   lineId: { type: String, required: true },
   chargeType: { type: String, enum: ['RENT', 'WATER', 'ELECTRICITY', 'OTHER'], required: true },
   description: { type: String, required: true, trim: true, maxlength: 200 },
-  amountCents: { type: Number, required: true, min: 1 },
+  billingMethod: { type: String, enum: ['FIXED', 'METERED', 'MANUAL'], default: 'FIXED' },
+  unitLabel: { type: String, trim: true, maxlength: 40, default: null },
+  amountCents: { type: Number, required: true, min: 0 },
   dueDay: { type: Number, min: 1, max: 31 },
 }, { _id: false });
 
@@ -38,6 +40,10 @@ HouseTypePlanVersionSchema.pre('validate', function(next) {
     const key = `${String(line.chargeType || '').toUpperCase()}::${String(line.description || '').trim().toLocaleLowerCase('en')}`;
     if (seen.has(key)) {
       this.invalidate('lines', `Duplicate plan line identity: ${line.chargeType}/${line.description}`);
+      break;
+    }
+    if ((line.billingMethod || 'FIXED') === 'FIXED' && !(Number.isSafeInteger(line.amountCents) && line.amountCents >= 1)) {
+      this.invalidate('lines', 'Fixed billing lines require a positive safe-integer amountCents');
       break;
     }
     seen.add(key);

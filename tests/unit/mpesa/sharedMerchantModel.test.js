@@ -48,7 +48,7 @@ describe('safeMerchantProfile', () => {
     const json = JSON.stringify(dto);
     expect(json).not.toMatch(/iv:tag:cipher|conv-1|Encrypted/);
     expect(dto.pullNominatedNumber).toEqual({ captured: true, masked: '2547****678' });
-    expect(dto.estates).toEqual([{ estateId: 'e1', status: 'ACTIVE' }]);
+    expect(dto.estates).toEqual([{ estateId: 'e1', status: 'ACTIVE', eligible: false }]);
   });
 });
 
@@ -83,11 +83,22 @@ describe('PayBill reference evidence (typed path)', () => {
     mappingActive: true,
     reference: { _id: oid('r'), status: 'ACTIVE', merchantProfileId: oid('m'), clientId: oid('a'), estateId: oid('b'), tenantId: oid('t'), tenancyId: oid('y') },
     profile: { _id: oid('m'), clientId: oid('a'), merchantType: 'PAYBILL', operationalState: 'ACTIVE' },
-    tenancy: { _id: oid('y'), clientId: oid('a'), estateId: oid('b'), tenantId: oid('t'), status: 'ACTIVE' },
-    txn: { merchantProfileId: oid('m'), clientId: oid('a'), transactionType: PAYBILL_TYPE, verificationState: 'MATCHED', amountCents: 1000, acceptedAmountCents: 1000, attributedTenantId: null, allocationReferenceId: oid('r') },
+    tenancy: {
+      _id: oid('y'), clientId: oid('a'), estateId: oid('b'), tenantId: oid('t'), houseId: oid('h'),
+      status: 'ACTIVE', startAt: new Date('2026-06-01T00:00:00Z'), endAt: null,
+    },
+    sourceHouse: { _id: oid('h'), clientId: oid('a'), estateId: oid('b') },
+    txn: {
+      merchantProfileId: oid('m'), clientId: oid('a'), transactionType: PAYBILL_TYPE,
+      transactionAt: new Date('2026-06-05T10:00:00Z'), verificationState: 'MATCHED',
+      amountCents: 1000, acceptedAmountCents: 1000,
+      allocationState: 'ALLOCATED_BY_REFERENCE', allocationReferenceId: oid('r'),
+      allocatedEstateId: oid('b'), allocatedTenantId: oid('t'), allocatedTenancyId: oid('y'),
+      attributedTenantId: null, attributedTenancyId: null,
+    },
   });
   const run = (mut) => { const b = base(); mut?.(b); return evaluateReferenceEvidence(b); };
-  test('agreeing evidence passes', () => expect(run().ok).toBe(true));
+  test('agreeing evidence passes', () => expect(run()).toEqual({ ok: true, reason: null }));
   test.each([
     ['REFERENCE_NOT_FOUND', (b) => { b.reference = null; }],
     ['REFERENCE_RETIRED', (b) => { b.reference.status = 'RETIRED'; }],

@@ -7,29 +7,40 @@ describe('G5 D-5 rent reminder', () => {
     houseNumber: 'A-01',
     period: '2026-12',
     dueDate: '05 Dec 2026',
-    rentOutstandingCents: 650000,
-    waterOutstandingCents: 20000,
-    electricityOutstandingCents: 0,
-    otherOutstandingCents: 10000,
+    chargeLines: [
+      { description: 'Rent', outstandingCents: 650000 },
+      { description: 'Water', outstandingCents: 20000 },
+      { description: 'Other', outstandingCents: 10000 },
+    ],
     previousArrearsCents: 50000,
     totalOutstandingCents: 730000,
     currency: 'KES',
   };
 
-  test('includes outstanding amounts by type, arrears and the saved due date', () => {
+  test('includes per-charge outstanding lines, arrears and the saved due date', () => {
     const message = previewSms('rent_reminder_d5', variables);
     expect(message).toContain('Rent due in five days on 05 Dec 2026');
-    expect(message).toContain('Rent outstanding:');
-    expect(message).toContain('Water outstanding:');
-    expect(message).toContain('Other outstanding:');
-    expect(message).toContain('Previous arrears:');
-    expect(message).toContain('Total outstanding:');
-    expect(message).not.toContain('Electricity outstanding:');
+    expect(message).toContain('Rent: KES 6,500');
+    expect(message).toContain('Water: KES 200');
+    expect(message).toContain('Other: KES 100');
+    expect(message).toContain('Previous arrears: KES 500');
+    expect(message).toContain('Total outstanding: KES 7,300');
+    expect(message).not.toContain('Electricity');
+    expect(message).not.toContain('undefined');
   });
 
   test('rejects incomplete financial or due-date data instead of printing zero/undefined', () => {
-    const { rentOutstandingCents, ...missingAmount } = variables;
-    expect(() => previewSms('rent_reminder_d5', missingAmount)).toThrow(/rentOutstandingCents/);
+    const { previousArrearsCents, ...missingArrears } = variables;
+    expect(() => previewSms('rent_reminder_d5', missingArrears)).toThrow(/previousArrearsCents/);
+    expect(() => previewSms('rent_reminder_d5', { ...variables, chargeLines: 'not-an-array' })).toThrow(/chargeLines/);
+    expect(() => previewSms('rent_reminder_d5', {
+      ...variables,
+      chargeLines: [{ description: 'Rent', outstandingCents: -1 }],
+    })).toThrow(/outstandingCents/);
+    expect(() => previewSms('rent_reminder_d5', {
+      ...variables,
+      chargeLines: [{ description: '', outstandingCents: 1000 }],
+    })).toThrow(/description/);
     expect(() => previewSms('rent_reminder_d5', { ...variables, dueDate: '' })).toThrow(/dueDate/);
     expect(() => previewSms('rent_reminder_d5', { ...variables, totalOutstandingCents: NaN })).toThrow(/totalOutstandingCents/);
   });

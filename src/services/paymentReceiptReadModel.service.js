@@ -16,6 +16,7 @@ import { RentCharge } from '../models/RentCharge.js';
 import { dateUtil } from '../utils/date.js';
 import { Errors } from '../utils/errors.js';
 import { paginatedResponse } from '../utils/pagination.js';
+import { escapeRegex } from '../utils/regex.js';
 
 const ID_RE = /^[a-f\d]{24}$/i;
 const RECEIPT_SOURCES = Object.freeze(['MANUAL', 'MPESA', 'BANK']);
@@ -88,6 +89,24 @@ function resolveFilters(clientId, estateFilter, query = {}) {
   if (query.startDate && !start) throw Errors.InvalidRequest('startDate must be a real Nairobi calendar date (YYYY-MM-DD)');
   if (query.endDate && !end) throw Errors.InvalidRequest('endDate must be a real Nairobi calendar date (YYYY-MM-DD)');
   if (start && end && start.start > end.end) throw Errors.InvalidRequest('startDate must not be after endDate');
+  const search = typeof query.search === 'string' ? query.search.trim().slice(0, 80) : '';
+  const sorts = ['NEWEST', 'OLDEST', 'AMOUNT_DESC', 'AMOUNT_ASC'];
+  const sort = query.sort ? String(query.sort) : 'NEWEST';
+  if (!sorts.includes(sort)) throw Errors.InvalidRequest('sort must be NEWEST, OLDEST, AMOUNT_DESC, or AMOUNT_ASC');
+  const allocationStates = ['ALL', 'ALLOCATED', 'PARTIAL', 'UNALLOCATED', 'UNKNOWN'];
+  const allocation = query.allocation ? String(query.allocation) : 'ALL';
+  if (!allocationStates.includes(allocation)) {
+    throw Errors.InvalidRequest('allocation must be ALL, ALLOCATED, PARTIAL, UNALLOCATED, or UNKNOWN');
+  }
+  const reconciliations = ['ALL', 'VERIFIED', 'EXCEPTIONS'];
+  const reconciliation = query.reconciliation ? String(query.reconciliation) : 'ALL';
+  if (!reconciliations.includes(reconciliation)) {
+    throw Errors.InvalidRequest('reconciliation must be ALL, VERIFIED, or EXCEPTIONS');
+  }
+  const period = query.period ? String(query.period) : null;
+  if (period && !/^\d{4}-(0[1-9]|1[0-2])$/.test(period)) {
+    throw Errors.InvalidRequest('period must be YYYY-MM');
+  }
   return {
     client,
     estates,
@@ -98,6 +117,11 @@ function resolveFilters(clientId, estateFilter, query = {}) {
     skip: (page - 1) * limit,
     origin: query.origin || null,
     tenderMethod: query.tenderMethod || null,
+    search,
+    sort,
+    allocation,
+    reconciliation,
+    period,
     dateRange: start || end ? {
       ...(start ? { $gte: start.start } : {}),
       ...(end ? { $lte: end.end } : {}),
@@ -496,6 +520,111 @@ function legacyManualBranch(f) {
   ];
 }
 
+function allocationStateExpression() {
+  return {
+    $switch: {
+      branches: [
+        {
+          case: { $eq: [{ $type: '$receiptAppliedCents' }, 'null'] },
+          then: 'UNKNOWN',
+        },
+        {
+          case: {
+            $and: [
+              { $gt: ['$receiptAppliedCents', 0] },
+              { $gt: [{ $ifNull: ['$newCreditCents', 0] }, 0] },
+            ],
+          },
+          then: 'PARTIAL',
+        },
+        {
+          case: { $gt: ['$receiptAppliedCents', 0] },
+          then: 'ALLOCATED',
+        },
+      ],
+      default: 'UNALLOCATED',
+    },
+  };
+}
+
+function sortStage(sort) {
+  if (sort === 'OLDEST') return { $sort: { receivedAt: 1, envelopeId: 1, origin: 1 } };
+  if (sort === 'AMOUNT_DESC') return { $sort: { grossReceivedCents: -1, receivedAt: -1, envelopeId: -1, origin: 1 } };
+  if (sort === 'AMOUNT_ASC') return { $sort: { grossReceivedCents: 1, receivedAt: -1, envelopeId: -1, origin: 1 } };
+  return { $sort: { receivedAt: -1, envelopeId: -1, origin: 1 } };
+}
+
+function scopeFilterStages(f) {
+  const stages = [];
+  if (f.search) {
+    const rx = new RegExp(escapeRegex(f.search), 'i');
+    stages.push(
+      { $lookup: { from: 'tenants', localField: 'tenantId', foreignField: '_id', as: '_searchTenant' } },
+      {
+        $set: {
+          _searchTenantName: {
+            $ifNull: [{ $arrayElemAt: ['$_searchTenant.name', 0] }, ''],
+          },
+        },
+      },
+      {
+        $match: {
+          $or: [
+            { paymentReference: rx },
+            { providerTransactionId: rx },
+            { sourceHouseNumber: rx },
+            { _searchTenantName: rx },
+            { period: rx },
+          ],
+        },
+      },
+      { $project: { _searchTenant: 0, _searchTenantName: 0 } }
+    );
+  }
+  if (f.reconciliation === 'EXCEPTIONS') {
+    stages.push({
+      $match: {
+        $or: [
+          { legacy: true },
+          { sourceAmountConsistent: false },
+          { settlementVersion: null },
+        ],
+      },
+    });
+  } else if (f.reconciliation === 'VERIFIED') {
+    stages.push({
+      $match: {
+        $and: [
+          { legacy: false },
+          { sourceAmountConsistent: { $ne: false } },
+          { settlementVersion: { $ne: null } },
+        ],
+      },
+    });
+  }
+  stages.push({ $addFields: { allocationState: allocationStateExpression() } });
+  if (f.allocation && f.allocation !== 'ALL') {
+    stages.push({ $match: { allocationState: f.allocation } });
+  }
+  return stages;
+}
+
+function breakdownStage(groupId) {
+  return [
+    {
+      $group: {
+        _id: groupId,
+        count: { $sum: 1 },
+        receivedCents: { $sum: '$grossReceivedCents' },
+        receiptAppliedCents: { $sum: { $ifNull: ['$receiptAppliedCents', 0] } },
+        creditAppliedCents: { $sum: { $ifNull: ['$creditAppliedCents', 0] } },
+        newCreditCents: { $sum: { $ifNull: ['$newCreditCents', 0] } },
+      },
+    },
+    { $sort: { _id: 1 } },
+  ];
+}
+
 async function aggregatePage(f) {
   const stages = manualBranch(f);
   // No origin filter means all source envelopes, including MANUAL receipts.
@@ -513,16 +642,104 @@ async function aggregatePage(f) {
     stages.push({ $unionWith: { coll: 'payments', pipeline: legacyManualBranch(f) } });
   }
   stages.push(
-    { $sort: { receivedAt: -1, envelopeId: -1, origin: 1 } },
+    ...scopeFilterStages(f),
+    sortStage(f.sort),
     {
       $facet: {
         items: [{ $skip: f.skip }, { $limit: f.limit }],
         total: [{ $count: 'count' }],
+        summary: [
+          {
+            $group: {
+              _id: null,
+              count: { $sum: 1 },
+              receivedCents: { $sum: '$grossReceivedCents' },
+              receiptAppliedCents: { $sum: { $ifNull: ['$receiptAppliedCents', 0] } },
+              creditAppliedCents: { $sum: { $ifNull: ['$creditAppliedCents', 0] } },
+              newCreditCents: { $sum: { $ifNull: ['$newCreditCents', 0] } },
+              knownAllocationRows: {
+                $sum: { $cond: [{ $ne: [{ $type: '$receiptAppliedCents' }, 'null'] }, 1, 0] },
+              },
+              legacyRows: { $sum: { $cond: ['$legacy', 1, 0] } },
+              amountInconsistentRows: {
+                $sum: { $cond: [{ $eq: ['$sourceAmountConsistent', false] }, 1, 0] },
+              },
+            },
+          },
+        ],
+        byOrigin: breakdownStage('$origin'),
+        byStatus: breakdownStage('$status'),
+        byTenderMethod: breakdownStage('$tenderMethod'),
+        byAllocation: breakdownStage('$allocationState'),
       },
     }
   );
   const [result] = await ManualReceipt.aggregate(stages).allowDiskUse(true);
-  return result || { items: [], total: [] };
+  return result || {
+    items: [], total: [], summary: [], byOrigin: [], byStatus: [], byTenderMethod: [], byAllocation: [],
+  };
+}
+
+async function chargeScopeSummary(f) {
+  const period = f.period || dateUtil.currentPeriod();
+  const scope = {
+    clientId: f.client,
+    ...estateMatch(f.estates),
+    ...(f.tenantId ? { tenantId: f.tenantId } : {}),
+    ...(f.houseId ? { houseId: f.houseId } : {}),
+  };
+  const now = new Date();
+  const [periodRows, openRows] = await Promise.all([
+    RentCharge.aggregate([
+      { $match: { ...scope, period } },
+      {
+        $group: {
+          _id: null,
+          chargeCount: { $sum: 1 },
+          billedCents: { $sum: { $add: [{ $ifNull: ['$amountDueCents', 0] }, { $ifNull: ['$adjustmentCents', 0] }] } },
+          paidCents: { $sum: { $ifNull: ['$amountPaidCents', 0] } },
+          outstandingCents: { $sum: { $cond: [{ $gt: ['$balanceCents', 0] }, '$balanceCents', 0] } },
+        },
+      },
+    ]),
+    RentCharge.aggregate([
+      {
+        $match: {
+          ...scope,
+          status: { $in: ['UNPAID', 'PARTIAL'] },
+          balanceCents: { $gt: 0 },
+        },
+      },
+      {
+        $group: {
+          _id: null,
+          openChargeCount: { $sum: 1 },
+          openOutstandingCents: { $sum: '$balanceCents' },
+          overdueCents: {
+            $sum: {
+              $cond: [
+                { $and: [{ $ne: ['$dueDate', null] }, { $lt: ['$dueDate', now] }] },
+                '$balanceCents',
+                0,
+              ],
+            },
+          },
+        },
+      },
+    ]),
+  ]);
+  const p = periodRows[0] || {};
+  const o = openRows[0] || {};
+  return {
+    period,
+    chargeCount: p.chargeCount || 0,
+    billedCents: p.billedCents || 0,
+    paidCents: p.paidCents || 0,
+    outstandingCents: p.outstandingCents || 0,
+    openChargeCount: o.openChargeCount || 0,
+    openOutstandingCents: o.openOutstandingCents || 0,
+    overdueCents: o.overdueCents || 0,
+  };
 }
 
 function movementQuery(rows) {
@@ -942,6 +1159,19 @@ async function hydratePage(items, f) {
   });
 }
 
+function breakdownRows(rows, label) {
+  return (rows || []).map((row) => ({
+    key: row._id == null ? 'UNKNOWN' : String(row._id),
+    label: row._id == null ? 'Unknown' : String(row._id),
+    count: row.count || 0,
+    receivedCents: row.receivedCents || 0,
+    receiptAppliedCents: row.receiptAppliedCents || 0,
+    creditAppliedCents: row.creditAppliedCents || 0,
+    newCreditCents: row.newCreditCents || 0,
+    ...(label ? { dimension: label } : {}),
+  }));
+}
+
 export const paymentReceiptReadModelService = {
   async list(clientId, estateFilter, query = {}) {
     const f = resolveFilters(clientId, estateFilter, query);
@@ -953,9 +1183,53 @@ export const paymentReceiptReadModelService = {
         throw Errors.ServiceUnavailable('M-PESA receipt query indexes are not ready');
       }
     }
-    const facet = await aggregatePage(f);
+    const [facet, charges] = await Promise.all([
+      aggregatePage(f),
+      chargeScopeSummary(f),
+    ]);
     const items = await hydratePage(facet.items || [], f);
     const total = facet.total?.[0]?.count || 0;
-    return paginatedResponse(items, total, { page: f.page, limit: f.limit });
+    const agg = facet.summary?.[0] || {};
+    const exceptionCount = (agg.legacyRows || 0) + (agg.amountInconsistentRows || 0);
+    const knownAllocationRows = agg.knownAllocationRows || 0;
+    const summary = {
+      receiptCount: agg.count || 0,
+      receivedCents: agg.receivedCents || 0,
+      receiptAppliedCents: agg.receiptAppliedCents || 0,
+      creditAppliedCents: agg.creditAppliedCents || 0,
+      newCreditCents: agg.newCreditCents || 0,
+      allocationComplete: knownAllocationRows === (agg.count || 0),
+      knownAllocationRows,
+      charges,
+      exceptionCount,
+      note: 'Received is gross canonical receipts in the active filter scope. Allocated against charges and new credit are receipt settlement components; charges billed and outstanding come from live RentCharge records for the same estate/tenant/house scope.',
+    };
+    const breakdowns = {
+      bySource: breakdownRows(facet.byOrigin, 'origin'),
+      byStatus: breakdownRows(facet.byStatus, 'status'),
+      byTenderMethod: breakdownRows(facet.byTenderMethod, 'tenderMethod'),
+      byAllocation: breakdownRows(facet.byAllocation, 'allocation'),
+      exceptions: {
+        count: exceptionCount,
+        legacyRows: agg.legacyRows || 0,
+        amountInconsistentRows: agg.amountInconsistentRows || 0,
+        filter: 'EXCEPTIONS',
+      },
+    };
+    const response = paginatedResponse(items, total, { page: f.page, limit: f.limit });
+    return {
+      ...response,
+      summary,
+      breakdowns,
+      appliedFilters: {
+        origin: f.origin,
+        tenderMethod: f.tenderMethod,
+        search: f.search || null,
+        sort: f.sort,
+        allocation: f.allocation,
+        reconciliation: f.reconciliation,
+        period: charges.period,
+      },
+    };
   },
 };

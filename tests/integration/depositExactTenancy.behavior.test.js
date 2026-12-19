@@ -5,7 +5,7 @@
  * concurrency and idempotent retries.
  */
 import mongoose from 'mongoose';
-import { hasMongo, connectTestDb, clearTestDb, disconnectTestDb } from '../helpers/db.js';
+import { describeWithMongo, connectTestDb, clearTestDb, disconnectTestDb } from '../helpers/db.js';
 import { prepareG3TestIndexes } from '../helpers/g3Indexes.js';
 import { supportsMongoTransactions } from '../../src/config/database.js';
 import { depositService } from '../../src/services/deposit.service.js';
@@ -17,7 +17,6 @@ import { House } from '../../src/models/House.js';
 import { Estate } from '../../src/models/Estate.js';
 import { Client } from '../../src/models/Client.js';
 
-const describeMongo = hasMongo ? describe : describe.skip;
 const actor = { _id: new mongoose.Types.ObjectId() };
 let n = 0;
 
@@ -41,7 +40,7 @@ async function world() {
   return { client, estA, estB, mkHouse, mkTenant, mkTenancy };
 }
 
-describeMongo('deposit exact-tenancy behaviour', () => {
+describeWithMongo('deposit exact-tenancy behaviour', () => {
   beforeAll(async () => {
     await connectTestDb();
     if (supportsMongoTransactions() !== true) throw new Error('Requires MongoDB transactions');

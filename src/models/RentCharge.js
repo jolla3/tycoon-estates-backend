@@ -54,9 +54,20 @@ const RentChargeSchema = new Schema(
       type: String,
       default: '',
     },
+    // Immutable original charge amount. Net due = amountDueCents + adjustmentCents.
     amountDueCents: {
       type: Number,
       required: true,
+    },
+    // Audited ChargeAdjustment impact. DEBIT increases due, CREDIT reduces due.
+    adjustmentCents: {
+      type: Number,
+      default: 0,
+    },
+    // Non-monetary CAS token serializing adjustments with allocations.
+    adjustmentRev: {
+      type: Number,
+      default: 0,
     },
     amountPaidCents: {
       type: Number,
@@ -109,6 +120,38 @@ const RentChargeSchema = new Schema(
       enum: ['HOUSE_TYPE', 'HOUSE_CONFIG', 'MONTHLY_RENT'],
       default: null,
     },
+
+    // Billing method + reproducible snapshots. Fixed charges remain the default
+    // for all historical rows.
+    billingMethod: {
+      type: String,
+      enum: ['FIXED', 'METERED', 'MANUAL'],
+      default: 'FIXED',
+    },
+    utilityType: {
+      type: String,
+      enum: ['WATER', 'ELECTRICITY', null],
+      default: null,
+    },
+    unitLabel: { type: String, default: null },
+    utilityReadingId: {
+      type: Schema.Types.ObjectId,
+      ref: 'UtilityReading',
+      default: null,
+    },
+    utilityRateId: {
+      type: Schema.Types.ObjectId,
+      ref: 'UtilityRate',
+      default: null,
+    },
+    readingMilli: { type: Number, default: null },
+    previousReadingMilli: { type: Number, default: null },
+    consumptionMilli: { type: Number, default: null },
+    rateMilliCentsPerUnit: { type: Number, default: null },
+    rateEffectiveFromPeriod: { type: String, default: null },
+    rateVersion: { type: Number, default: null },
+    manualChargeIdempotencyKey: { type: String, default: null },
+    manualChargeNote: { type: String, default: '' },
 
     // G3.3 non-monetary CAS token for concurrent allocation serialization.
     allocationRev: {

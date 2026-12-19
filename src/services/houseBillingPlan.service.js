@@ -135,6 +135,8 @@ async function resolveHouseBillingPlan(house, context, { session } = {}) {
             amountCents: line.amountCents,
             dueDay: line.dueDay,
             planLineId: line.lineId || null,
+            billingMethod: line.billingMethod || 'FIXED',
+            unitLabel: line.unitLabel || null,
           };
         });
         assertUniquePlanLines(lines);
@@ -165,6 +167,8 @@ async function resolveHouseBillingPlan(house, context, { session } = {}) {
       amountCents: line.amountCents,
       dueDay: line.dueDay,
       planLineId: line.lineId,
+      billingMethod: line.billingMethod || 'FIXED',
+      unitLabel: line.unitLabel || null,
     }));
     assertUniquePlanLines(lines);
     return {
@@ -206,6 +210,8 @@ async function resolveHouseBillingPlan(house, context, { session } = {}) {
       dueDay: config.dueDay,
       planLineId: `HOUSE_CONFIG:${config._id}`,
       billingConfigId: config._id,
+      billingMethod: config.billingMethod || 'FIXED',
+      unitLabel: config.unitLabel || null,
     }));
     assertUniquePlanLines(lines);
 

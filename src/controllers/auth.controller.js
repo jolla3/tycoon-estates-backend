@@ -15,6 +15,11 @@ export const authController = {
   async login(req, res, next) {
     try {
       const user = await authService.login(req.body.email, req.body.password);
+      // Session fixation protection: issue a fresh session id at the privilege
+      // boundary (login) instead of reusing any pre-auth session identifier.
+      await new Promise((resolve, reject) => {
+        req.session.regenerate((err) => (err ? reject(err) : resolve()));
+      });
       req.session.userId = String(user._id);
       // Persist before responding so a fast follow-up /auth/me sees the session.
       await new Promise((resolve, reject) => {

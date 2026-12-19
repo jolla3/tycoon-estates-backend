@@ -85,6 +85,10 @@ jest.unstable_mockModule('../../src/models/MpesaCollectionReference.js', () => (
 jest.unstable_mockModule('../../src/models/House.js', () => ({ House: {} }));
 jest.unstable_mockModule('../../src/services/houseBillingPlan.service.js', () => ({
   resolveRentDueDayForPeriod: jest.fn(async (selectedHouse) => selectedHouse.dueDay ?? 5),
+  planLinesForHouse: jest.fn(),
+  resolveHouseBillingPlan: jest.fn(),
+  resolveRegistrationBillingPlan: jest.fn(),
+  resolveDueDay: jest.fn(() => 5),
 }));
 jest.unstable_mockModule('../../src/config/database.js', () => ({ supportsMongoTransactions: () => true }));
 

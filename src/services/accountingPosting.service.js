@@ -88,9 +88,10 @@ async function applyChargeProjection(chargeId, scope, session) {
   if (!charge) {
     throw Errors.Conflict('RentCharge disappeared during allocation projection');
   }
+  const netDue = charge.amountDueCents + (charge.adjustmentCents || 0);
   charge.amountPaidCents = paid;
-  charge.balanceCents = charge.amountDueCents - paid;
-  charge.status = statusAfterPayment(charge.amountDueCents, paid);
+  charge.balanceCents = netDue - paid;
+  charge.status = statusAfterPayment(netDue, paid);
   await charge.save({ session });
   return charge;
 }
@@ -182,10 +183,11 @@ async function inspectExistingPayment(payment, expected, { session }) {
       }
     }
     const charge = chargeById.get(chargeId);
+    const netDue = charge.amountDueCents + (charge.adjustmentCents || 0);
     if (totalForCharge < expectedPaid
       || charge.amountPaidCents !== totalForCharge
-      || charge.balanceCents !== charge.amountDueCents - totalForCharge
-      || charge.status !== statusAfterPayment(charge.amountDueCents, totalForCharge)) {
+      || charge.balanceCents !== netDue - totalForCharge
+      || charge.status !== statusAfterPayment(netDue, totalForCharge)) {
       throw Errors.Conflict('Existing RentCharge paid/balance/status projection differs from its allocations');
     }
   }

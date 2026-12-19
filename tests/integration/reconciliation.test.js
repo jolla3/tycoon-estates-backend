@@ -119,6 +119,14 @@ describeWithMongo('Tenancy-scoped Bank reconciliation', () => {
     });
   }
 
+  async function chargeFor(txn) {
+    return RentCharge.findOne({
+      clientId: client._id,
+      tenancyId: tenancy._id,
+      period: dateUtil.periodOf(txn.transactionDate),
+    });
+  }
+
   async function setProcessingClaim(txn, token, expiresAt = new Date(Date.now() + 60_000)) {
     const claimed = await BankTransaction.findOneAndUpdate(
       { _id: txn._id },

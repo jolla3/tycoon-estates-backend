@@ -46,6 +46,11 @@ export const houseBillingConfigService = {
   async upsert(clientId, houseId, body, estateFilter = null) {
     const initialHouse = await loadAccessibleHouse(clientId, houseId, estateFilter);
     const { chargeType, amountCents, dueDay, isActive } = body;
+    const billingMethod = ["FIXED", "METERED", "MANUAL"].includes(body.billingMethod) ? body.billingMethod : "FIXED";
+    const unitLabel = body.unitLabel ? String(body.unitLabel).trim().slice(0, 40) : null;
+    if (billingMethod !== "FIXED" && !["WATER", "ELECTRICITY"].includes(chargeType)) {
+      throw Errors.InvalidRequest("Metered or manual billing lines must be WATER or ELECTRICITY");
+    }
     const description = String(body.description || chargeType || '').trim();
     if (!['RENT', 'WATER', 'ELECTRICITY', 'OTHER'].includes(chargeType)) {
       throw Errors.InvalidRequest('Invalid chargeType');
@@ -117,6 +122,8 @@ export const houseBillingConfigService = {
             $set: {
               ...identity,
               amountCents,
+              billingMethod,
+              unitLabel,
               dueDay: dueDay ?? house.dueDay,
               isActive: isActive !== false,
               frequency: 'monthly',

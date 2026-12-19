@@ -32,6 +32,19 @@ const broadcastSchema = z
     }
   });
 
+const statementSchema = z
+  .object({
+    tenantId: z.string().min(1).optional(),
+    houseId: z.string().min(1).optional(),
+    period: z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/).optional(),
+    forceResend: z.boolean().optional(),
+  })
+  .strict()
+  .refine((data) => data.tenantId || data.houseId, {
+    message: 'Statement SMS requires a tenantId or houseId',
+    path: ['tenantId'],
+  });
+
 const previewSchema = z.object({
   template: z
     .enum(['billing_notification', 'rent_reminder', 'arrears_notice', 'payment_confirmation'])
@@ -77,6 +90,15 @@ router.post(
   smsRateLimiter,
   validate(broadcastSchema),
   smsController.broadcast
+);
+router.post(
+  '/statement',
+  authenticate,
+  clientContext,
+  authorize('CLIENT_OWNER', 'CLIENT_ADMIN', 'STAFF'),
+  smsRateLimiter,
+  validate(statementSchema),
+  smsController.sendStatement
 );
 router.post(
   '/preview',

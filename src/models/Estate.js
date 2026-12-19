@@ -11,6 +11,9 @@ const EstateSchema = new Schema(
     currency: { type: String, default: 'KES' },
     timezone: { type: String, default: BUSINESS_TZ },
     defaultDueDay: { type: Number, default: 5, min: 1, max: 31 },
+    // MANUAL keeps automatic statement SMS off until an owner/admin opts in.
+    billingSmsMode: { type: String, enum: ['MANUAL', 'AUTO'], default: 'MANUAL' },
+    billingSmsTemplateVersion: { type: String, default: 'billing_notification:v3' },
     isActive: { type: Boolean, default: true },
   },
   { timestamps: true }

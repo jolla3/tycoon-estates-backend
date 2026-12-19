@@ -18,6 +18,8 @@ const HouseBillingConfigSchema = new Schema(
       required: true,
     },
     description: { type: String, default: '' },
+    billingMethod: { type: String, enum: ['FIXED', 'METERED', 'MANUAL'], default: 'FIXED' },
+    unitLabel: { type: String, default: null },
     amountCents: { type: Number, required: true, min: 0 },
     // 1–31, Nairobi calendar day (clamped to month end). Falls back to house.dueDay / estate default.
     dueDay: { type: Number, min: 1, max: 31 },

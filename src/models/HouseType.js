@@ -13,6 +13,8 @@ const DefaultBillingLineSchema = new Schema(
       required: true,
     },
     description: { type: String, default: '' },
+    billingMethod: { type: String, enum: ['FIXED', 'METERED', 'MANUAL'], default: 'FIXED' },
+    unitLabel: { type: String, trim: true, maxlength: 40, default: null },
     amountCents: { type: Number, required: true, min: 0 },
     dueDay: { type: Number, min: 1, max: 31 },
   },

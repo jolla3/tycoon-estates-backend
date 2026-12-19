@@ -25,8 +25,12 @@ const SmsMessageSchema = new Schema(
       ],
       default: 'general',
     },
-    // e.g. billing_notification:v1 — persisted so historical records stay unambiguous
+    // e.g. billing_notification:v3 — persisted so historical records stay unambiguous
     notificationVersion: { type: String, default: null, index: true },
+    templateVersion: { type: String, default: null },
+    statementId: { type: Schema.Types.ObjectId, ref: 'BillingStatement', default: null },
+    statementRevision: { type: Number, default: null },
+    segmentCount: { type: Number, default: null },
     // Shared id for all per-recipient jobs created by one broadcast request
     broadcastId: { type: String, default: null, index: true },
     period: { type: String, default: null }, // YYYY-MM when applicable
@@ -70,7 +74,7 @@ SmsMessageSchema.index({ clientId: 1, tenantId: 1, type: 1, period: 1, notificat
 export const SmsMessage = mongoose.model('SmsMessage', SmsMessageSchema);
 
 export const NOTIFICATION_VERSIONS = {
-  billing_notification: 'billing_notification:v2',
+  billing_notification: 'billing_notification:v3',
   rent_reminder: 'rent_reminder:v2',
   arrears_notice: 'arrears_notice:v1',
   payment_confirmation: 'payment_confirmation:v1',

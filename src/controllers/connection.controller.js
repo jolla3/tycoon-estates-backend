@@ -4,7 +4,7 @@ import { apiResponse } from '../utils/apiResponse.js';
 export const connectionController = {
   async list(req, res, next) {
     try {
-      apiResponse.success(res, await connectionService.list(req.clientId));
+      apiResponse.success(res, await connectionService.list(req.clientId, req.estateFilter));
     } catch (err) { next(err); }
   },
 
@@ -21,7 +21,7 @@ export const connectionController = {
 
   async get(req, res, next) {
     try {
-      apiResponse.success(res, await connectionService.getPublic(req.clientId, req.params.id));
+      apiResponse.success(res, await connectionService.getPublic(req.clientId, req.params.id, req.estateFilter));
     } catch (err) { next(err); }
   },
 
@@ -31,7 +31,8 @@ export const connectionController = {
         req.clientId,
         req.params.id,
         req.body.credentialMaterial,
-        req.currentUser?._id
+        req.currentUser?._id,
+        req.estateFilter
       );
       apiResponse.success(res, connection, 'Bank connection reauthorization attempted');
     } catch (err) { next(err); }
@@ -42,7 +43,8 @@ export const connectionController = {
       const connection = await connectionService.disconnect(
         req.clientId,
         req.params.id,
-        req.currentUser?._id
+        req.currentUser?._id,
+        req.estateFilter
       );
       apiResponse.success(res, connection, 'Bank connection disconnected');
     } catch (err) { next(err); }

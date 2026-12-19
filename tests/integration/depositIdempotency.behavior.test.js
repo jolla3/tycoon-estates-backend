@@ -2,7 +2,7 @@
  * Behavioural deposit idempotency — requires MONGODB_URI to a disposable replica set.
  */
 import mongoose from 'mongoose';
-import { hasMongo, connectTestDb, clearTestDb, disconnectTestDb } from '../helpers/db.js';
+import { describeWithMongo, connectTestDb, clearTestDb, disconnectTestDb } from '../helpers/db.js';
 import { prepareG3TestIndexes } from '../helpers/g3Indexes.js';
 import { depositService } from '../../src/services/deposit.service.js';
 import { Deposit } from '../../src/models/Deposit.js';
@@ -16,8 +16,6 @@ import { Client } from '../../src/models/Client.js';
 import { AuditLog } from '../../src/models/AuditLog.js';
 
 import { supportsMongoTransactions } from '../../src/config/database.js';
-
-const describeMongo = hasMongo ? describe : describe.skip;
 
 async function seed() {
   const suffix = `${Date.now()}-${Math.random().toString(16).slice(2, 8)}`;
@@ -59,7 +57,7 @@ async function seed() {
   };
 }
 
-describeMongo('deposit idempotency behaviour', () => {
+describeWithMongo('deposit idempotency behaviour', () => {
   beforeAll(async () => {
     await connectTestDb();
     if (supportsMongoTransactions() !== true) {
